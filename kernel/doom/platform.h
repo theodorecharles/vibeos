@@ -5,15 +5,24 @@
 unsigned doom_platform_ticks_ms(void);
 void doom_platform_pump(void);
 void doom_platform_log(const char *message);
+int doom_platform_read_sectors(unsigned lba, unsigned count, void *out);
 int doom_platform_read_sector(unsigned lba, void *sector);
 int doom_platform_write_sector(unsigned lba, const void *sector);
 
-/* A zero start result means no usable WAD, or the engine previously quit. */
+/* Capture the original initialized data once at boot, before first use. */
+void doom_prepare(void);
+/* A zero start result means no usable WAD or an engine initialization error. */
 int doom_start(void);
 void doom_tick(void);
+void doom_audio_suspend(int suspended);
+int desktop_midi_play(const unsigned char *data, unsigned length);
+void desktop_midi_stop(void);
+int desktop_midi_active(void);
 void doom_stop(void);                  /* Suspend; doom_start resumes. */
 void doom_key(unsigned char scancode); /* PS/2 set 1, including releases. */
 int doom_is_running(void);
+int doom_has_session(void);
+void doom_request_quit(void);
 int doom_has_wad(void);
 const unsigned *doom_framebuffer(void); /* 320 x 200 packed 0x00RRGGBB. */
 unsigned doom_frame_number(void);

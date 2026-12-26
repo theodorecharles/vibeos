@@ -2,6 +2,7 @@
 """Black-box QEMU integration test. Never writes to the supplied disk image."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -9,19 +10,64 @@ import subprocess
 import tempfile
 import time
 
+def desktop_visible(frame):
+    """Check for the shell's text and dark, translucent viewport in a P6 frame."""
+    header, dimensions, depth, pixels = frame.split(b'\n', 3)
+    width, height = map(int, dimensions.split())
+    if header != b'P6' or depth != b'255' or len(pixels) != width * height * 3:
+        return False
+    # Both the old opaque shell and the glass shell print three lines at boot.
+    if not any(pixels.count(ink) >= 120 for ink in (b'\xbc\xf3\xe7', b'\x8c\xeb\xb9')):
+        return False
+    dark = 0
+    for row in range(8, 18):
+        for column in range(5, 15):
+            offset = (width * (row * height // 24) + column * width // 30) * 3
+            r, g, b = pixels[offset:offset + 3]
+            if 0 < r <= 80 and 0 < g <= 90 and 12 < b <= 112:
+                dark += 1
+    return dark >= 60
+
 class VM:
-    def __init__(self, image, output, name='test', snapshot=True, vga='std', memory=128):
+    def __init__(self, image, output, name='test', snapshot=True, vga='std', memory=128,
+                 extra_args=(), allow_reboot=False, measure_desktop=False,
+                 qemu='qemu-system-i386', cpu='qemu32,+rdrand', display='none', env=None,
+                 login=True):
+        # Automated setup must never create an account on a real disk.
+        # Persistence tests use private TemporaryDirectory copies, all
+        # other tests get an ephemeral QEMU snapshot by default.
+        path = Path(image).resolve()
+        self.disposable = (path.parent.parent == Path(tempfile.gettempdir()).resolve()
+                           and path.parent.name.startswith(('vibe-', 'vibecc-'))
+                           and path.parent.stat().st_uid == os.getuid()
+                           and not path.parent.stat().st_mode & 0o077
+                           and path.is_file() and path.stat().st_nlink == 1)
+        if login and not snapshot and not self.disposable:
+            raise ValueError('Automatic login needs a snapshot or a private vibe- temporary disk copy')
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.serial = self.output / (name + '-serial.log')
+        self.stderr = self.output / (name + '-qemu.log')
         self.tmp = tempfile.TemporaryDirectory(prefix='vibe-qmp-')
         sock = str(Path(self.tmp.name) / 'qmp.sock')
-        args = ['qemu-system-i386', '-m', str(memory), '-vga', vga, '-drive',
+        args = [qemu, '-cpu', cpu, '-machine', 'pc,vmport=on', '-m', str(memory), '-vga', vga, '-drive',
                 f'file={Path(image).resolve()},format=raw,if=ide', '-serial',
-                f'file:{self.serial}', '-display', 'none', '-qmp', f'unix:{sock},server=on,wait=off', '-no-reboot']
+                f'file:{self.serial}', '-display', display, '-qmp', f'unix:{sock},server=on,wait=off']
+        args.extend(extra_args)
+        if not allow_reboot: args.append('-no-reboot')
         if snapshot: args.append('-snapshot')
-        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.started = time.monotonic()
+        # A chatty renderer can fill an undrained stderr pipe and stall the VM.
+        with self.stderr.open('wb') as stderr:
+            self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=stderr, env=env)
         self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.settimeout(15)
+        try:
+            self.connect(sock, measure_desktop, login)
+        except BaseException:
+            self.close()
+            raise
+    def connect(self, sock, measure_desktop, login):
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -29,13 +75,55 @@ class VM:
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 if self.process.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError('QEMU failed to start: ' + self.process.stderr.read().decode())
+                    raise RuntimeError('QEMU failed to start: ' + self.stderr.read_text(errors='replace'))
                 time.sleep(.05)
         self.stream = self.socket.makefile('rwb', buffering=0)
         self.read()
         self.command('qmp_capabilities')
         self.wait_text('PIT 1000 Hz', 15)
+        if login:
+            self.test_login()
+        if measure_desktop:
+            frame = Path(self.tmp.name) / 'ready.ppm'
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                self.command('screendump', {'filename': str(frame)})
+                if desktop_visible(frame.read_bytes()):
+                    self.desktop_ms = (time.monotonic() - self.started) * 1000
+                    break
+                time.sleep(.01)
+            else:
+                raise AssertionError('Timed out waiting for the first desktop frame')
         time.sleep(.3)
+    def test_login(self):
+        """Exercise the guest's normal keyboard path on a disposable disk."""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            log = self.log()
+            if 'Desktop ready' in log:
+                return  # Earlier builds without a login screen.
+            if 'Login: create account' in log:
+                fields = ('testuser', 'vibetest1', 'vibetest1')
+                break
+            if 'Login: password' in log:
+                if not self.disposable:
+                    raise AssertionError('Expected an unused image. Supply a clean test build.')
+                fields = ('vibetest1',)
+                break
+            if 'Login: storage error' in log or self.process.poll() is not None:
+                raise AssertionError('Guest could not start login:\n' + log)
+            time.sleep(.05)
+        else:
+            raise AssertionError('Timed out waiting for login:\n' + self.log())
+        # The serial prompt precedes the first wallpaper and font upload.
+        # On TCG give PS/2 time to drain between successive field redraws.
+        time.sleep(.35)
+        for value in fields:
+            for key in value:
+                self.key(key, .055, 20)
+            self.key('ret', .15)
+        self.wait_text('Login: welcome', 30)
+        self.wait_text('Desktop ready', 20)
     def read(self):
         line = self.stream.readline()
         if not line: raise RuntimeError('QEMU monitor closed')
@@ -91,10 +179,16 @@ class VM:
         except ImportError: pass
         return path
     def close(self):
-        try: self.command('quit')
-        except (BrokenPipeError, RuntimeError): pass
-        self.process.wait(timeout=10)
-        self.stream.close()
+        if hasattr(self, 'stream'):
+            try: self.command('quit')
+            except (OSError, RuntimeError): pass
+            self.stream.close()
+        elif self.process.poll() is None:
+            self.process.terminate()
+        try: self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
         self.socket.close()
         self.tmp.cleanup()
     def __enter__(self): return self

@@ -21,9 +21,12 @@ VibeOS changes to vendored source:
   intercepts at its engine call boundary. Upstream's generic build left the
   process exit inside its disabled original-platform branch.
 
+- `i_sound.c` and `i_sound.h` recognize the native VibeOS sound modules as
+  a build option independent of the upstream SDL mixer.
+
 The adapter and freestanding runtime live in `kernel/doom/`; build definitions
-are in `kernel/doom/doom.mk`. Engine compilation excludes SDL, X11, sound,
-multiplayer, and Dehacked support. The rendering resolution is the original
+are in `kernel/doom/doom.mk`. The native sound adapter uses the HDA driver and a VibeOS integer synthesizer.
+The engine build excludes SDL, X11, multiplayer and Dehacked support. The rendering resolution is the original
 320 by 200 pixels; VibeOS scales this framebuffer to the display.
 
 ## Game data
@@ -62,8 +65,12 @@ stored data. Config files use the same storage.
 
 F12 suspends the engine and releases held keys. Relaunching resumes with the
 engine clock adjusted for the time spent on the desktop. The game's Quit menu
-ends the engine; reboot to initialize another engine instance. Audio is not
-implemented in this port.
+releases the engine heap and restores its initial globals so the next launch
+starts a fresh engine. The game plays digital effects from DMX lumps, converts
+MUS using the vendored engine converter and reads standard MIDI scores with
+TinyMidiLoader v0.7. The native integer synth uses up to 18 simultaneous
+voices. TinyMidiLoader's Zlib license notice is in its header.
+[Upstream source](https://github.com/schellingb/TinySoundFont/blob/a3621a19c6504885cd9583e6e26c35bc954fc8ec/tml.h)
 
 `make test-doom-runtime` executes the exact freestanding runtime as a 32-bit
 Linux process, validating allocation/coalescing, WAD reads, saved-file

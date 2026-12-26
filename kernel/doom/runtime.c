@@ -452,7 +452,9 @@ struct SaveEntry
 static struct SaveEntry saves[SAVE_COUNT];
 static unsigned char *save_buffers[SAVE_COUNT];
 static unsigned wad_size, wad_lba;
-static unsigned cached_wad_sector = UINT_MAX;
+#define WAD_CACHE_SECTORS 16u
+static unsigned cached_wad_sector, cached_wad_count;
+static unsigned char wad_cache[WAD_CACHE_SECTORS * 512];
 static char wad_name[32];
 struct DoomFile
 {
@@ -487,6 +489,7 @@ static int sync_directory(void)
 void doom_runtime_init(void)
 {
     unsigned i;
+    cached_wad_count = 0;
     heap = (Block *)DOOM_HEAP_START;
     heap->size = DOOM_HEAP_SIZE - sizeof(Block);
     heap->available = 1;
@@ -643,19 +646,24 @@ size_t fread(void *ptr, size_t size, size_t n, FILE *f)
         unsigned count = want - done;
         if (f->kind == 1)
         {
-            unsigned off = f->pos & 511;
-            if (count > 512 - off)
-                count = 512 - off;
-            if (cached_wad_sector != wad_lba + f->pos / 512)
+            unsigned sector = f->pos / 512;
+            if (sector < cached_wad_sector || sector - cached_wad_sector >= cached_wad_count)
             {
-                if (!doom_platform_read_sector(wad_lba + f->pos / 512, disk_sector))
+                unsigned sectors = (wad_size + 511) / 512 - sector;
+                if (sectors > WAD_CACHE_SECTORS) sectors = WAD_CACHE_SECTORS;
+                cached_wad_count = 0;
+                if (!doom_platform_read_sectors(wad_lba + sector, sectors, wad_cache))
                 {
                     f->error = 1;
                     break;
                 }
-                cached_wad_sector = wad_lba + f->pos / 512;
+                cached_wad_sector = sector;
+                cached_wad_count = sectors;
             }
-            memcpy(out + done, disk_sector + off, count);
+            unsigned off = f->pos - cached_wad_sector * 512;
+            unsigned available = cached_wad_count * 512 - off;
+            if (count > available) count = available;
+            memcpy(out + done, wad_cache + off, count);
         }
         else if (f->kind == 2)
             memcpy(out + done, save_buffers[f->slot] + f->pos, count);

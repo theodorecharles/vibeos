@@ -1,0 +1,168 @@
+// Launch this example with  vibe run /share/orbit.vibe
+// Try changing the planet sizes, speeds and colors in a local copy.
+
+// One turn is 1024 steps. Approximate sine using only integer arithmetic.
+// This function borrows the table exclusively during initialization.
+fn fill_wave(wave: &mut Buffer) {
+    for phase in 0..wave.len() {
+        let n = phase % 512;
+        let arc = n * (512 - n);
+        let height = 16384 * arc / (1310720 - 4 * arc);
+        if phase < 512 {
+            wave.set(phase, height);
+        } else {
+            wave.set(phase, -height);
+        }
+    }
+}
+
+fn sky(theme: i32) -> i32 {
+    if theme == 1 { return 0x091327; }
+    if theme == 2 { return 0x06232c; }
+    0x1b1236
+}
+
+fn accent(theme: i32) -> i32 {
+    if theme == 1 { return 0xffb65f; }
+    if theme == 2 { return 0x55ead0; }
+    0xc698ff
+}
+
+fn ring(r: i32, ink: i32, bg: i32) {
+    circle(202, 180, r, ink);
+    circle(202, 180, r - 1, bg);
+}
+
+fn space(theme: i32, tick: i32) {
+    let bg = sky(theme);
+    clear(bg);
+    let mut ink = 0x253855;
+    if theme == 2 { ink = 0x14515b; }
+    if theme == 3 { ink = 0x482e69; }
+    ring(148, ink, bg);
+    ring(108, ink, bg);
+    ring(67, ink, bg);
+
+    // A fixed star field with two slowly pulsing guide stars.
+    for i in 0..18 {
+        let x = 18 + (i * 229 + 31) % 370;
+        let y = 16 + (i * i * 19 + i * 37) % 325;
+        rect(x, y, 2, 2, 0x8099c1);
+    }
+    for i in 0..2 {
+        let x = 61 + 281 * i;
+        let y = 86 + 182 * i;
+        let r = 2 + ((tick + i * 32) / 32) % 2;
+        rect(x - r, y, r * 2 + 1, 1, 0xc9e2ff);
+        rect(x, y - r, 1, r * 2 + 1, 0xc9e2ff);
+    }
+
+    // The star has a soft corona around its bright core.
+    circle(202, 180, 46, ink);
+    if theme == 1 { circle(202, 180, 38, 0x824047); }
+    if theme == 2 { circle(202, 180, 38, 0x168892); }
+    if theme == 3 { circle(202, 180, 38, 0x8d55bf); }
+    circle(202, 180, 31, accent(theme));
+    circle(202, 180, 24, 0xfff4d8);
+    circle(197, 174, 14, 0xfffef5);
+}
+
+// All three planets share the same read-only table. A quarter turn
+// converts sine into cosine for the horizontal coordinate.
+fn planet(wave: &Buffer, phase: i32, orbit: i32, size: i32, light: i32, shade: i32) {
+    let dx = wave.get((phase + 256) % 1024);
+    let dy = wave.get(phase % 1024);
+    let x = 202 + dx * orbit / 1024;
+    let y = 180 + dy * orbit / 1024;
+    let sx = dx * size / 4096;
+    let sy = dy * size / 4096;
+    circle(x, y, size, shade);
+    circle(x - sx, y - sy, size * 3 / 4, light);
+    circle(x - sx * 2, y - sy * 2, 2, 0xf6fbff);
+    if orbit == 108 {
+        let mx = wave.get((phase * 4 + 256) % 1024) * 23 / 1024;
+        let my = wave.get((phase * 4) % 1024) * 23 / 1024;
+        circle(x + mx, y + my, 4, 0xcbdbef);
+    }
+    if orbit == 148 {
+        rect(x - 25, y + 4, 17, 2, 0xf8d7ae);
+        rect(x - 8, y + 1, 16, 3, 0xffefe0);
+        rect(x + 8, y - 1, 17, 2, 0xf8d7ae);
+    }
+}
+
+fn option(id: i32, selected: i32) {
+    let y = 86 + (id - 1) * 42;
+    let mut bg = 0x1c2a43;
+    if id == selected { bg = 0x314664; }
+    rect(429, y, 186, 35, bg);
+    circle(448, y + 17, 7, accent(id));
+    if id == selected { rect(429, y, 3, 35, accent(id)); }
+    if id == 1 { text(468, y + 12, "1   Solar", 0xf1f6ff); }
+    if id == 2 { text(468, y + 12, "2   Aurora", 0xf1f6ff); }
+    if id == 3 { text(468, y + 12, "3   Violet", 0xf1f6ff); }
+}
+
+fn controls(theme: i32, speed: i32, paused: bool) {
+    rect(405, 0, 235, 360, 0x111c32);
+    rect(405, 0, 1, 360, 0x243956);
+    text(429, 24, "O R B I T", 0xffffff);
+    text(565, 24, "VIBE", accent(theme));
+    text(429, 62, "Star color", 0x95afce);
+    for i in 1..4 { option(i, theme); }
+    rect(429, 222, 186, 35, 0x1c2a43);
+    text(442, 234, "S     Speed", 0xe8f2ff);
+    if speed == 1 { text(583, 234, "1x", accent(theme)); }
+    if speed == 2 { text(583, 234, "2x", accent(theme)); }
+    if speed == 4 { text(583, 234, "4x", accent(theme)); }
+    rect(429, 264, 186, 35, accent(theme));
+    if paused {
+        text(442, 276, "SPACE Resume", 0x111c32);
+    } else {
+        text(442, 276, "SPACE Pause", 0x111c32);
+    }
+    text(442, 320, "Q     Exit", 0x95afce);
+}
+
+fn main() {
+    let mut wave = Buffer::new(1024);
+    fill_wave(&mut wave);
+    let mut theme = 1;
+    let mut speed = 1;
+    let mut paused = false;
+    let mut tick = 0;
+    canvas();
+    loop {
+        let mut ch = key();
+        if click() {
+            let x = mouse_x();
+            let y = mouse_y();
+            if x >= 429 && x < 615 {
+                if y >= 86 && y < 205 && (y - 86) % 42 < 35 {
+                    ch = '1' + (y - 86) / 42;
+                }
+                if y >= 222 && y < 257 { ch = 's'; }
+                if y >= 264 && y < 299 { ch = ' '; }
+                if y >= 306 && y < 346 { ch = 'q'; }
+            }
+        }
+        if ch == 'q' || ch == 'Q' { break; }
+        if ch >= '1' && ch <= '3' { theme = ch - '0'; }
+        if ch == ' ' { paused = !paused; }
+        if ch == 's' || ch == 'S' {
+            speed *= 2;
+            if speed > 4 { speed = 1; }
+        }
+        if !paused || ch != 0 {
+            space(theme, tick);
+            // Relative orbital periods approximate Kepler's third law.
+            planet(&wave, tick * 33 / 10 + 380, 67, 8, 0xff916f, 0xb34f58);
+            planet(&wave, tick * 16 / 10 + 900, 108, 13, 0x79e9ef, 0x296fab);
+            planet(&wave, tick + 140, 148, 17, 0xffcf91, 0xbf7161);
+            controls(theme, speed, paused);
+            show();
+        }
+        if !paused { tick = (tick + speed) % 10240; }
+        sleep(16);
+    }
+}

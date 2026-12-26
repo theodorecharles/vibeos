@@ -1,0 +1,19 @@
+#ifndef VIBEOS_LWIPOPTS_H
+#define VIBEOS_LWIPOPTS_H
+
+#define NO_SYS 1
+#define LWIP_NETCONN 0
+#define LWIP_SOCKET 0
+#define SYS_LIGHTWEIGHT_PROT 0
+#define LWIP_DHCP 1
+#define LWIP_DNS 1
+#define LWIP_NETIF_HOSTNAME 1
+#define LWIP_STATS 0
+#define MEM_ALIGNMENT 4
+#define MEM_SIZE (64 * 1024)
+#define PBUF_POOL_SIZE 48
+#define TCP_MSS 1460
+#define TCP_WND (12 * TCP_MSS)
+#define TCP_SND_BUF (4 * TCP_MSS)
+#define LWIP_NETIF_STATUS_CALLBACK 1
+#endif

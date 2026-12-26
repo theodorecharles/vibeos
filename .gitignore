@@ -1,3 +1,50 @@
 /build/
 __pycache__/
 *.pyc
+*.pyo
+
+# Disk images, VMware/QEMU virtual machine state & locks
+*.img
+*.iso
+*.vmdk
+*.vmx
+*.vmsd
+*.vmxf
+*.vmem
+*.vmsn
+*.nvram
+*.scoreboard
+*.lck/
+*.codex-pipe
+
+# Logs, sockets, temporary captures & build artifacts
+*.log
+*.sock
+*.tmp
+*.swp
+*~
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.vhb
+*.vf
+*.vwp
+*.vpkg
+*.vku
+
+# Game assets & archives (case-insensitive)
+*.wad
+*.WAD
+*.zip
+*.ZIP
+
+# Secrets & local credentials
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*credentials*

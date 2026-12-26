@@ -8,6 +8,7 @@ import struct
 import tempfile
 import urllib.request
 import zipfile
+from disk_access import offline_disk
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "0.13.0"
@@ -107,7 +108,8 @@ def main():
         if args.command == "fetch":
             fetch()
         else:
-            install(args.image, args.wad)
+            with offline_disk(args.image):
+                install(args.image, args.wad)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         parser.exit(1, f"doom-assets: {error}\n")
 

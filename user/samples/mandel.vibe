@@ -1,0 +1,512 @@
+// Launch this example with  vibe run /share/mandel.vibe
+// Interactive Mandelbrot fractal explorer in pure Vibe 0.1 using Q24
+// fixed-point integer math, Buffers, and 2D run-length coalescing.
+// Controls: Click to zoom in, +/- zoom, WASD pan, 1-4 landmarks,
+//           P palette, H toggle HUD, R reset, Q or Esc exit.
+
+const COLS: i32 = 80;
+const ROWS: i32 = 45;
+const CELLS: i32 = 3600;
+const BLOCK: i32 = 8;
+
+const Q24_ONE: i32 = 16777216;
+const Q24_TWO: i32 = 33554432;
+const Q24_FOUR: i32 = 67108864;
+const Q24_QUARTER: i32 = 4194304;
+const Q24_BULB_R2: i32 = 1048576;
+
+const STEP0: i32 = 851968;
+const INIT_CX: i32 = -9227469;
+const INIT_CY: i32 = 0;
+const MAX_ZOOM: i32 = 16;
+const MAX_FRACTAL_RECTS: i32 = 475;
+
+fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    v
+}
+
+fn isqrt(n: i32) -> i32 {
+    if n <= 0 { return 0; }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+// Exact split-12-bit Q24 fixed-point multiply: (a * b) >> 24 without 64-bit math.
+// Safe for all |a|, |b| <= 2.0 (33,554,432) with zero signed 32-bit overflow.
+fn mul_q24(a: i32, b: i32) -> i32 {
+    let ah = a >> 12;
+    let al = a & 4095;
+    let bh = b >> 12;
+    let bl = b & 4095;
+    ah * bh + ((ah * bl + al * bh + ((al * bl) >> 12)) >> 12)
+}
+
+// Returns 0 if inside the Mandelbrot set, or 1..max_iter on escape.
+fn mandel_iter(cx: i32, cy: i32, max_iter: i32) -> i32 {
+    // Fast analytic skip for the main cardioid and period-2 bulb.
+    let xm = cx - Q24_QUARTER;
+    if xm > -Q24_ONE && xm < Q24_ONE && cy > -Q24_ONE && cy < Q24_ONE {
+        let cy2 = mul_q24(cy, cy);
+        let q = mul_q24(xm, xm) + cy2;
+        if q < Q24_ONE && mul_q24(q, q + xm) < (cy2 >> 2) {
+            return 0;
+        }
+    }
+    let bx = cx + Q24_ONE;
+    if bx > -Q24_QUARTER && bx < Q24_QUARTER && cy > -Q24_QUARTER && cy < Q24_QUARTER {
+        if mul_q24(bx, bx) + mul_q24(cy, cy) <= Q24_BULB_R2 {
+            return 0;
+        }
+    }
+
+    let mut zx = 0;
+    let mut zy = 0;
+    for i in 1..max_iter + 1 {
+        if zx > Q24_TWO || zx < -Q24_TWO || zy > Q24_TWO || zy < -Q24_TWO {
+            return i;
+        }
+        let zx2 = mul_q24(zx, zx);
+        let zy2 = mul_q24(zy, zy);
+        if zx2 + zy2 > Q24_FOUR {
+            return i;
+        }
+        let zxy = mul_q24(zx, zy);
+        zx = zx2 - zy2 + cx;
+        zy = (zxy << 1) + cy;
+    }
+    0
+}
+
+fn compute_mandel(iters: &mut Buffer, center_x: i32, center_y: i32, step: i32, max_iter: i32) {
+    let half = step >> 1;
+    for gy in 0..ROWS {
+        let cy = center_y + (gy - 22) * step;
+        let row = gy * COLS;
+        for gx in 0..COLS {
+            let cx = center_x + (gx - 40) * step + half;
+            iters.set(row + gx, mandel_iter(cx, cy, max_iter));
+        }
+    }
+}
+
+fn band_color(palette: i32, b: i32) -> i32 {
+    if palette == 0 {
+        // Electric Abyss
+        if b == 0 { return 0x050712; }
+        if b == 1 { return 0x091028; }
+        if b == 2 { return 0x0d1b44; }
+        if b == 3 { return 0x122a66; }
+        if b == 4 { return 0x163d8a; }
+        if b == 5 { return 0x1556ad; }
+        if b == 6 { return 0x0e74c4; }
+        if b == 7 { return 0x0b95cf; }
+        if b == 8 { return 0x12b8d4; }
+        if b == 9 { return 0x2cd6cc; }
+        if b == 10 { return 0x6ae8c1; }
+        if b == 11 { return 0xb5f2a8; }
+        if b == 12 { return 0xf4e888; }
+        if b == 13 { return 0xffc45c; }
+        if b == 14 { return 0xff8e47; }
+        return 0xfff4d6;
+    }
+    if palette == 1 {
+        // Solar Flare
+        if b == 0 { return 0x09040a; }
+        if b == 1 { return 0x1c0710; }
+        if b == 2 { return 0x360a14; }
+        if b == 3 { return 0x550f16; }
+        if b == 4 { return 0x781816; }
+        if b == 5 { return 0x9c2414; }
+        if b == 6 { return 0xc03610; }
+        if b == 7 { return 0xde4f0e; }
+        if b == 8 { return 0xf26f12; }
+        if b == 9 { return 0xfc911e; }
+        if b == 10 { return 0xffb436; }
+        if b == 11 { return 0xffd25a; }
+        if b == 12 { return 0xffe885; }
+        if b == 13 { return 0xfff4b0; }
+        if b == 14 { return 0xfffad4; }
+        return 0xffffff;
+    }
+    if palette == 2 {
+        // Neon Synth
+        if b == 0 { return 0x080514; }
+        if b == 1 { return 0x160a2e; }
+        if b == 2 { return 0x291152; }
+        if b == 3 { return 0x421878; }
+        if b == 4 { return 0x611e99; }
+        if b == 5 { return 0x8622b0; }
+        if b == 6 { return 0xb026b8; }
+        if b == 7 { return 0xd92eb0; }
+        if b == 8 { return 0xf5429e; }
+        if b == 9 { return 0xff66a3; }
+        if b == 10 { return 0xff8ec2; }
+        if b == 11 { return 0xd4a6ff; }
+        if b == 12 { return 0x8cd1ff; }
+        if b == 13 { return 0x4ce8ff; }
+        if b == 14 { return 0x9cf7ff; }
+        return 0xf0fdff;
+    }
+    // Emerald Matrix
+    if b == 0 { return 0x040b08; }
+    if b == 1 { return 0x071a12; }
+    if b == 2 { return 0x0a2e1d; }
+    if b == 3 { return 0x0d452a; }
+    if b == 4 { return 0x0f5f38; }
+    if b == 5 { return 0x117a46; }
+    if b == 6 { return 0x149654; }
+    if b == 7 { return 0x1ab364; }
+    if b == 8 { return 0x27cf74; }
+    if b == 9 { return 0x42e388; }
+    if b == 10 { return 0x6df0a0; }
+    if b == 11 { return 0x9bf7ba; }
+    if b == 12 { return 0xc4fcd4; }
+    if b == 13 { return 0xdefee7; }
+    if b == 14 { return 0xeffef3; }
+    0xffffff
+}
+
+// Quantize escape counts into smooth auto-ranged bands (0 = inside, 1..15 = gradient)
+// and return the most frequent band to serve as the single-op clear() background.
+fn quantize_bands(iters: &Buffer, bands: &mut Buffer, hist: &mut Buffer, num_bands: i32) -> i32 {
+    let mut min_it = 999999;
+    let mut max_it = 0;
+    for i in 0..CELLS {
+        let it = iters.get(i);
+        if it > 0 {
+            if it < min_it { min_it = it; }
+            if it > max_it { max_it = it; }
+        }
+    }
+    for b in 0..16 {
+        hist.set(b, 0);
+    }
+    let span = max_it - min_it;
+    for i in 0..CELLS {
+        let it = iters.get(i);
+        let mut b = 0;
+        if it > 0 {
+            if span <= 0 {
+                b = 1;
+            } else {
+                let rel = it - min_it;
+                let norm = isqrt(rel * 10000 / span);
+                let mut k = norm * (num_bands - 1) / 100;
+                if k >= num_bands { k = num_bands - 1; }
+                b = 1 + k * 14 / (num_bands - 1);
+            }
+        }
+        bands.set(i, b);
+        hist.set(b, hist.get(b) + 1);
+    }
+
+    let mut best_band = 0;
+    let mut best_count = -1;
+    for b in 0..16 {
+        let c = hist.get(b);
+        if c > best_count {
+            best_count = c;
+            best_band = b;
+        }
+    }
+    best_band
+}
+
+// Horizontal run-length coalescing extended vertically into maximal rectangles.
+// When emit is false, counts the exact number of rects needed without drawing.
+fn coalesce_mosaic(bands: &Buffer, vis: &mut Buffer, bg_band: i32, palette: i32, emit: bool) -> i32 {
+    for i in 0..CELLS {
+        vis.set(i, 0);
+    }
+    let mut count = 0;
+    for y in 0..ROWS {
+        let row = y * COLS;
+        let mut x = 0;
+        while x < COLS {
+            let b = bands.get(row + x);
+            if vis.get(row + x) != 0 || b == bg_band {
+                x += 1;
+                continue;
+            }
+            let mut x2 = x + 1;
+            while x2 < COLS {
+                if vis.get(row + x2) != 0 || bands.get(row + x2) != b {
+                    break;
+                }
+                x2 += 1;
+            }
+            for k in x..x2 {
+                vis.set(row + k, 1);
+            }
+            let mut y2 = y + 1;
+            while y2 < ROWS {
+                let r2 = y2 * COLS;
+                let mut ok = true;
+                for k in x..x2 {
+                    if vis.get(r2 + k) != 0 || bands.get(r2 + k) != b {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok { break; }
+                for k in x..x2 {
+                    vis.set(r2 + k, 1);
+                }
+                y2 += 1;
+            }
+            if emit && count < MAX_FRACTAL_RECTS {
+                rect(x * BLOCK, y * BLOCK, (x2 - x) * BLOCK, (y2 - y) * BLOCK, band_color(palette, b));
+            }
+            count += 1;
+            x = x2;
+        }
+    }
+    count
+}
+
+fn draw_digit(x: i32, y: i32, d: i32, col: i32) {
+    if d == 0 { text(x, y, "0", col); return; }
+    if d == 1 { text(x, y, "1", col); return; }
+    if d == 2 { text(x, y, "2", col); return; }
+    if d == 3 { text(x, y, "3", col); return; }
+    if d == 4 { text(x, y, "4", col); return; }
+    if d == 5 { text(x, y, "5", col); return; }
+    if d == 6 { text(x, y, "6", col); return; }
+    if d == 7 { text(x, y, "7", col); return; }
+    if d == 8 { text(x, y, "8", col); return; }
+    text(x, y, "9", col);
+}
+
+// Left-aligned decimal number; returns the x coordinate immediately after the last digit.
+fn draw_num_left(x: i32, y: i32, mut val: i32, max_digits: i32, col: i32) -> i32 {
+    if val < 0 { val = 0; }
+    let mut div = 1;
+    for k in 1..max_digits {
+        div *= 10;
+    }
+    let max_val = div * 10 - 1;
+    if val > max_val { val = max_val; }
+    let mut started = false;
+    let mut pos = x;
+    for i in 0..max_digits {
+        let d = (val / div) % 10;
+        if d != 0 || started || i == max_digits - 1 {
+            draw_digit(pos, y, d, col);
+            pos += 8;
+            started = true;
+        }
+        if div > 1 { div /= 10; }
+    }
+    pos
+}
+
+fn draw_hud(zoom: i32, palette: i32, rects: i32) {
+    let mut accent = 0x2cd6cc;
+    if palette == 1 { accent = 0xffb436; }
+    else if palette == 2 { accent = 0xff66a3; }
+    else if palette == 3 { accent = 0x42e388; }
+
+    // Top-left telemetry card (at most 17 draw ops).
+    rect(8, 8, 226, 44, 0x2a456e);
+    rect(9, 9, 224, 42, 0x091120);
+    text(18, 14, "MANDELBROT", 0xf1f6ff);
+    if palette == 0 { text(114, 14, "ABYSS", accent); }
+    else if palette == 1 { text(114, 14, "SOLAR", accent); }
+    else if palette == 2 { text(114, 14, "SYNTH", accent); }
+    else { text(114, 14, "MATRIX", accent); }
+
+    text(18, 32, "ZOOM", 0x8ea7c7);
+    let end_x = draw_num_left(58, 32, 1 << zoom, 5, accent);
+    text(end_x, 32, "x", accent);
+
+    text(124, 32, "RECTS", 0x8ea7c7);
+    let mut shown_rects = rects;
+    if shown_rects > MAX_FRACTAL_RECTS { shown_rects = MAX_FRACTAL_RECTS; }
+    draw_num_left(172, 32, shown_rects, 3, 0xe8f2ff);
+
+    // Subtle center crosshair (2 draw ops).
+    rect(315, 180, 11, 1, 0xe2e8f0);
+    rect(320, 175, 1, 11, 0xe2e8f0);
+
+    // Compact bottom control strip (3 draw ops).
+    rect(0, 337, 640, 1, 0x2a456e);
+    rect(0, 338, 640, 22, 0x091120);
+    text(14, 344, "Click:Zoom  +/-  WASD:Pan  1-4:Spots  P:Color  H:HUD  R:Reset  Q:Exit", 0xc8dcf5);
+}
+
+fn render_frame(iters: &Buffer, bands: &mut Buffer, vis: &mut Buffer, hist: &mut Buffer,
+                zoom: i32, palette: i32, show_hud: bool) {
+    // Try full 15-band gradient first; smoothly adapt band count only if an
+    // ultra-dense filament region would exceed MAX_FRACTAL_RECTS (475).
+    let mut bg = quantize_bands(iters, bands, hist, 15);
+    let mut needed = coalesce_mosaic(&bands, vis, bg, palette, false);
+    if needed > MAX_FRACTAL_RECTS {
+        bg = quantize_bands(iters, bands, hist, 10);
+        needed = coalesce_mosaic(&bands, vis, bg, palette, false);
+    }
+    if needed > MAX_FRACTAL_RECTS {
+        bg = quantize_bands(iters, bands, hist, 6);
+        needed = coalesce_mosaic(&bands, vis, bg, palette, false);
+    }
+    if needed > MAX_FRACTAL_RECTS {
+        bg = quantize_bands(iters, bands, hist, 3);
+        needed = coalesce_mosaic(&bands, vis, bg, palette, false);
+    }
+
+    clear(band_color(palette, bg));
+    let emitted = coalesce_mosaic(&bands, vis, bg, palette, true);
+    if show_hud {
+        draw_hud(zoom, palette, emitted);
+    }
+    show();
+}
+
+fn main() {
+    let mut iters = Buffer::new(CELLS);
+    let mut bands = Buffer::new(CELLS);
+    let mut vis = Buffer::new(CELLS);
+    let mut hist = Buffer::new(16);
+
+    let mut center_x = INIT_CX;
+    let mut center_y = INIT_CY;
+    let mut zoom = 0;
+    let mut palette = 0;
+    let mut spot = 1;
+    let mut show_hud = true;
+    let mut need_compute = true;
+    let mut need_draw = true;
+
+    canvas();
+
+    loop {
+        let mut ch = key();
+        if click() {
+            let mx = mouse_x();
+            let my = mouse_y();
+            if show_hud && my >= 338 {
+                if mx >= 104 && mx < 122 { ch = '+'; }
+                else if mx >= 122 && mx < 146 { ch = '-'; }
+                else if mx >= 224 && mx < 310 {
+                    spot += 1;
+                    if spot > 4 { spot = 1; }
+                    ch = '0' + spot;
+                } else if mx >= 310 && mx < 382 { ch = 'p'; }
+                else if mx >= 382 && mx < 438 { ch = 'h'; }
+                else if mx >= 438 && mx < 510 { ch = 'r'; }
+                else if mx >= 510 { ch = 'q'; }
+            } else {
+                // Center on the clicked complex coordinate and zoom in 2x.
+                let step = STEP0 >> zoom;
+                let dx = (mx - 320) * step / BLOCK;
+                let dy = (my - 180) * step / BLOCK;
+                center_x = clamp(center_x + dx, -41943040, 25165824);
+                center_y = clamp(center_y + dy, -25165824, 25165824);
+                if zoom < MAX_ZOOM { zoom += 1; }
+                need_compute = true;
+                need_draw = true;
+            }
+        }
+
+        if ch == 'q' || ch == 'Q' || ch == 27 { break; }
+        if ch == 'r' || ch == 'R' || ch == '1' {
+            center_x = INIT_CX;
+            center_y = INIT_CY;
+            zoom = 0;
+            spot = 1;
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == '2' {
+            // Seahorse Valley
+            center_x = -12499026;
+            center_y = 1895825;
+            zoom = 6;
+            spot = 2;
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == '3' {
+            // Elephant Valley
+            center_x = 4726444;
+            center_y = 142606;
+            zoom = 5;
+            spot = 3;
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == '4' {
+            // Real-axis Mini-Brot
+            center_x = -29662118;
+            center_y = 0;
+            zoom = 6;
+            spot = 4;
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == '+' || ch == '=' || ch == 'z' || ch == 'Z' {
+            if zoom < MAX_ZOOM {
+                zoom += 1;
+                need_compute = true;
+                need_draw = true;
+            }
+        }
+        if ch == '-' || ch == '_' || ch == 'x' || ch == 'X' {
+            if zoom > 0 {
+                zoom -= 1;
+                need_compute = true;
+                need_draw = true;
+            }
+        }
+        if ch == 'a' || ch == 'A' {
+            let pan = (STEP0 >> zoom) * 16;
+            center_x = clamp(center_x - pan, -41943040, 25165824);
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == 'd' || ch == 'D' {
+            let pan = (STEP0 >> zoom) * 16;
+            center_x = clamp(center_x + pan, -41943040, 25165824);
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == 'w' || ch == 'W' {
+            let pan = (STEP0 >> zoom) * 9;
+            center_y = clamp(center_y - pan, -25165824, 25165824);
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == 's' || ch == 'S' {
+            let pan = (STEP0 >> zoom) * 9;
+            center_y = clamp(center_y + pan, -25165824, 25165824);
+            need_compute = true;
+            need_draw = true;
+        }
+        if ch == 'p' || ch == 'P' {
+            palette = (palette + 1) % 4;
+            need_draw = true;
+        }
+        if ch == 'h' || ch == 'H' {
+            show_hud = !show_hud;
+            need_draw = true;
+        }
+
+        if need_compute {
+            let step = STEP0 >> zoom;
+            let max_iter = 48 + zoom * 6;
+            compute_mandel(&mut iters, center_x, center_y, step, max_iter);
+            need_compute = false;
+        }
+        if need_draw {
+            render_frame(&iters, &mut bands, &mut vis, &mut hist, zoom, palette, show_hud);
+            need_draw = false;
+        }
+        sleep(16);
+    }
+}

@@ -1,0 +1,189 @@
+// Launch in VibeOS: vibe run /share/ui_demo.vibe
+// Or build to disk: vibe build /share/ui_demo.vibe /home/user/ui_demo
+//
+// Interactive VibeUI sample in Vibe 0.1 demonstrating title headers,
+// multi-column rows, labels, buttons, checkboxes, sliders, live progress,
+// Buffer ownership/borrowing, keyboard shortcuts and clean exit summary.
+
+fn clamp_pct(value: i32) -> i32 {
+    if value < 0 { return 0; }
+    if value > 100 { return 100; }
+    value
+}
+
+fn flag_int(flag: bool) -> i32 {
+    if flag { return 1; }
+    0
+}
+
+fn compute_progress(level: i32, count: i32, boost: bool) -> i32 {
+    clamp_pct(level + count * 2 + flag_int(boost) * 20)
+}
+
+// Preset table layout: 4 fields [level, threshold, boost, count] per preset.
+fn init_presets(table: &mut Buffer) {
+    // 1: Eco
+    table.set(0, 25);
+    table.set(1, 50);
+    table.set(2, 0);
+    table.set(3, 0);
+    // 2: Balanced
+    table.set(4, 50);
+    table.set(5, 60);
+    table.set(6, 0);
+    table.set(7, 5);
+    // 3: Turbo
+    table.set(8, 85);
+    table.set(9, 70);
+    table.set(10, 1);
+    table.set(11, 5);
+}
+
+fn preset_field(table: &Buffer, preset: i32, field: i32) -> i32 {
+    table.get((preset - 1) * 4 + field)
+}
+
+fn main() {
+    let mut presets = Buffer::new(12);
+    init_presets(&mut presets);
+
+    let mut count = 0;
+    let mut level = 40;
+    let mut threshold = 60;
+    let mut boost = false;
+    let mut auto_step = false;
+    let mut preset = 0;
+    let mut tick = 0;
+    let mut quit = false;
+
+    while !quit {
+        if auto_step {
+            tick += 1;
+            if tick >= 12 {
+                tick = 0;
+                level += 2;
+                if level > 100 { level = 0; }
+                preset = 0;
+            }
+        } else {
+            tick = 0;
+        }
+
+        ui_begin("VibeUI Control Deck (Tab/Arrows/Click, Q or Esc exits)");
+
+        ui_row(4);
+        if ui_button("-1") {
+            if count > 0 { count -= 1; }
+            preset = 0;
+        }
+        if ui_button("+1") {
+            if count < 50 { count += 1; }
+            preset = 0;
+        }
+        if ui_button("+10") {
+            count += 10;
+            if count > 50 { count = 50; }
+            preset = 0;
+        }
+        if ui_button("Reset") {
+            count = 0;
+            level = 40;
+            threshold = 60;
+            boost = false;
+            auto_step = false;
+            preset = 0;
+        }
+
+        ui_row(3);
+        let mut chosen = 0;
+        if ui_button("Preset: Eco") { chosen = 1; }
+        if ui_button("Preset: Balanced") { chosen = 2; }
+        if ui_button("Preset: Turbo") { chosen = 3; }
+        if chosen > 0 {
+            level = preset_field(&presets, chosen, 0);
+            threshold = preset_field(&presets, chosen, 1);
+            boost = preset_field(&presets, chosen, 2) != 0;
+            count = preset_field(&presets, chosen, 3);
+            preset = chosen;
+        }
+
+        ui_row(2);
+        let next_boost = ui_check("Boost +20%", boost);
+        if next_boost != boost {
+            boost = next_boost;
+            preset = 0;
+        }
+        auto_step = ui_check("Auto-Advance", auto_step);
+
+        let next_level = ui_slider("Output Level", level);
+        if next_level != level {
+            level = next_level;
+            preset = 0;
+        }
+        let next_threshold = ui_slider("Threshold", threshold);
+        if next_threshold != threshold {
+            threshold = next_threshold;
+            preset = 0;
+        }
+
+        ui_row(1);
+        let progress = compute_progress(level, count, boost);
+        if progress >= 100 {
+            ui_label("Meter: PEAK (100%) - Maximum output reached");
+        } else if progress >= threshold {
+            ui_label("Meter: ACTIVE - Output meets target threshold");
+        } else if auto_step {
+            ui_label("Meter: AUTO - Sweeping output level...");
+        } else {
+            ui_label("Meter: STANDBY - Raise level or boost to reach target");
+        }
+        ui_progress(progress);
+
+        ui_row(2);
+        if preset == 1 {
+            ui_label("Profile: Eco (25 / 50)");
+        } else if preset == 2 {
+            ui_label("Profile: Balanced (50 / 60)");
+        } else if preset == 3 {
+            ui_label("Profile: Turbo (85 / 70 + Boost)");
+        } else {
+            ui_label("Profile: Custom");
+        }
+        if ui_button("Quit") { quit = true; }
+
+        ui_end();
+
+        let ch = key();
+        if ch == 'q' || ch == 'Q' {
+            quit = true;
+        } else if ch == 'r' || ch == 'R' {
+            count = 0;
+            level = 40;
+            threshold = 60;
+            boost = false;
+            auto_step = false;
+            preset = 0;
+        } else if ch >= '1' && ch <= '3' {
+            let pick = ch - '0';
+            level = preset_field(&presets, pick, 0);
+            threshold = preset_field(&presets, pick, 1);
+            boost = preset_field(&presets, pick, 2) != 0;
+            count = preset_field(&presets, pick, 3);
+            preset = pick;
+        } else if ch == '+' || ch == '=' {
+            if count < 50 { count += 1; }
+            preset = 0;
+        } else if ch == '-' {
+            if count > 0 { count -= 1; }
+            preset = 0;
+        }
+
+        if !quit { sleep(16); }
+    }
+
+    let final_progress = compute_progress(level, count, boost);
+    println!(
+        "ui_demo: done count={} level={} threshold={} boost={} auto={} progress={}",
+        count, level, threshold, flag_int(boost), flag_int(auto_step), final_progress
+    );
+}

@@ -5,6 +5,14 @@
  */
 #include "../kernel/kernel.c"
 
+/* The focus/close harness runs outside a VM. */
+void web_stop(void) {}
+int doom_has_session(void) { return 0; }
+void doom_request_quit(void) {}
+void audio_wav_stop(void) {}
+void desktop_midi_stop(void) {}
+void picture_release(struct picture *image) { image->pixels = 0; }
+
 static void check(int condition, int code)
 {
     if (!condition) {
@@ -19,8 +27,75 @@ static int intersects(struct Window *a, struct Window *b)
         a->y < b->y + b->h && a->y + a->h > b->y;
 }
 
+static void check_glass(void)
+{
+    /* Exercise the widest scanline, then a partial last sample in both axes. */
+    static u32 pixels[MAX_SCREEN_W * 43 + 2];
+    backbuffer = pixels + 1;
+    screen_h = 43;
+    for (int odd = 0; odd < 2; odd++) {
+        screen_w = MAX_SCREEN_W - odd;
+        graphics_reset_clip();
+        pixels[0] = pixels[1 + screen_w * screen_h] = 0xdeadbeef;
+        int mid = (int)screen_w / 2;
+        fill_rect(0, 0, mid, screen_h, 0);
+        fill_rect(mid, 0, screen_w - mid, screen_h, 0xffffff);
+        glass_panel(0, 0, screen_w, screen_h, 9, 9, 0, 0);
+        u32 *line = backbuffer + 20 * screen_w;
+        check(line[mid - 12] == 0 && line[mid + 12] == 0xffffff, 70);
+        check(line[mid - 1] > 0 && line[mid] < 0xffffff && line[mid - 1] <= line[mid], 71);
+        check(backbuffer[0] == 0 && backbuffer[screen_w * screen_h - 1] == 0xffffff, 72);
+        check(pixels[0] == 0xdeadbeef && pixels[1 + screen_w * screen_h] == 0xdeadbeef, 73);
+    }
+    desktop_gpu = 1;
+    fill_rect(0, 0, screen_w, screen_h, 0);
+    graphics_set_clip(20, 10, 60, 20);
+    glass_panel(0, 0, 95, 42, 0, 0, 0xffffff, 128);
+    draw_text(24, 12, " ", 0xffffff, GLASS_TEXT);
+    for (int y = 0; y < (int)screen_h; y++) {
+        for (int x = 0; x < (int)screen_w; x++) {
+            u32 expected = x >= 20 && x < 80 && y >= 10 && y < 30 ? GLASS_MASK | 0x7f7f7f : 0;
+            check(backbuffer[y * screen_w + x] == expected, 74);
+        }
+    }
+    glass_shadow(48, 10, 60, 20);
+    check((backbuffer[20 * screen_w + 47] & 0xff000000) == GLASS_MASK, 75);
+    gpu_paint_layer = 1;
+    fill_rect(20, 10, 60, 20, 0xfe000000);
+    glass_panel(0, 0, 95, 42, 0, 0, 0xffffff, 128);
+    u32 *sample = backbuffer + 20 * screen_w + 47;
+    check(*sample == 0x7f7f7f7f, 76);
+    glass_span(47, 20, 1, 0x000000, 128);
+    check(*sample == 0x3f3f3f3f, 77);
+    glass_shadow(48, 10, 60, 20);
+    check((*sample >> 24) > 0 && (*sample >> 24) < 63, 78);
+    check(glass_over(0xff222222, 0xcccccc, 128) == 0x777777, 79);
+    check(glass_over(0xfe000000, 0xaaaaaa, 0) == 0xfe000000, 80);
+    check(glass_over(0xfe000000, 0xaaaaaa, 256) == 0xaaaaaa, 81);
+    draw_char(24, 12, 'A', 0xffffff, GLASS_TEXT);
+    int soft_ink = 0;
+    for (int row = 12; row < 12 + FONT_H; row++) {
+        for (int col = 24; col < 24 + FONT_W; col++) {
+            u32 pixel = backbuffer[row * screen_w + col];
+            if ((pixel >> 24) > 0 && (pixel >> 24) < 127 && (pixel & 255) > 127) soft_ink++;
+        }
+    }
+    check(soft_ink > 0, 82);
+    gpu_paint_layer = 0;
+    desktop_gpu = 0;
+    graphics_reset_clip();
+}
+
 void _start(void)
 {
+    struct MemoryRange map[] = {{.base = 0x100000, .size = 0x1ff00000, .type = 1},
+                                {.base = 0x0d000000, .size = 4096, .type = 2}};
+    check(memory_range_usable(map, 2, X64_ARENA, 0x0d000000), 85);
+    check(!memory_range_usable(map, 2, 0x0d000000, 0x11000000), 86);
+    check(!memory_range_usable(map, 65, X64_ARENA, X64_END), 87);
+    map[1].size = ~0ull;
+    check(!memory_range_usable(map, 2, 0x0d000000, 0x11000000), 88);
+    check_glass();
     static const int widths[] = {320, 640, 800, 1024, 1280, 1920};
     static const int heights[] = {200, 480, 600, 768, 800, 1080};
     for (int size = 0; size < 6; size++) {

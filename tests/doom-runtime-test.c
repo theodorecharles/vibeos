@@ -58,6 +58,12 @@ int doom_platform_read_sector(unsigned lba, void *out)
     }
     return 0;
 }
+int doom_platform_read_sectors(unsigned lba, unsigned count, void *out)
+{
+    for (unsigned i = 0; i < count; i++)
+        if (!doom_platform_read_sector(lba + i, (unsigned char *)out + i * 512)) return 0;
+    return 1;
+}
 int doom_platform_write_sector(unsigned lba, const void *in)
 {
     writes++;

@@ -1,0 +1,642 @@
+// Launch this example with  vibe run /share/pong.vibe
+// Neon Pong at 60 FPS on VibeOS's 640x360 canvas.
+// Controls: W/S or Click to move left paddle, SPACE pause/rematch,
+//           D cycle AI difficulty, R reset match, Q or Esc exit.
+
+const FP: i32 = 16;
+const TOP_Y: i32 = 44;
+const BOT_Y: i32 = 332;
+const MID_X: i32 = 320;
+const MID_Y: i32 = 188;
+const LPAD_X: i32 = 28;
+const RPAD_X: i32 = 602;
+const PAD_W: i32 = 10;
+const PAD_HALF: i32 = 30;
+const PAD_MIN_Y: i32 = 76;
+const PAD_MAX_Y: i32 = 300;
+const BALL_R: i32 = 5;
+const WIN_SCORE: i32 = 7;
+
+fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    v
+}
+
+fn iabs(v: i32) -> i32 {
+    if v < 0 { return -v; }
+    v
+}
+
+fn isqrt(n: i32) -> i32 {
+    if n <= 0 { return 0; }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+fn draw_digit_sm(x: i32, y: i32, d: i32, col: i32) {
+    if d == 0 { text(x, y, "0", col); return; }
+    if d == 1 { text(x, y, "1", col); return; }
+    if d == 2 { text(x, y, "2", col); return; }
+    if d == 3 { text(x, y, "3", col); return; }
+    if d == 4 { text(x, y, "4", col); return; }
+    if d == 5 { text(x, y, "5", col); return; }
+    if d == 6 { text(x, y, "6", col); return; }
+    if d == 7 { text(x, y, "7", col); return; }
+    if d == 8 { text(x, y, "8", col); return; }
+    text(x, y, "9", col);
+}
+
+fn draw_num2(x: i32, y: i32, mut val: i32, col: i32) {
+    if val < 0 { val = 0; }
+    if val > 99 { val = 99; }
+    draw_digit_sm(x, y, val / 10, col);
+    draw_digit_sm(x + 8, y, val % 10, col);
+}
+
+// Big arcade 7-segment score digit (20x34 px, at most 7 rects).
+fn draw_seg_digit(x: i32, y: i32, d: i32, col: i32) {
+    let mut mask = 0x3f;
+    if d == 1 { mask = 0x06; }
+    else if d == 2 { mask = 0x5b; }
+    else if d == 3 { mask = 0x4f; }
+    else if d == 4 { mask = 0x66; }
+    else if d == 5 { mask = 0x6d; }
+    else if d == 6 { mask = 0x7d; }
+    else if d == 7 { mask = 0x07; }
+    else if d == 8 { mask = 0x7f; }
+    else if d == 9 { mask = 0x6f; }
+
+    if (mask & 1) != 0 { rect(x + 3, y, 14, 4, col); }
+    if (mask & 2) != 0 { rect(x + 16, y + 3, 4, 13, col); }
+    if (mask & 4) != 0 { rect(x + 16, y + 18, 4, 13, col); }
+    if (mask & 8) != 0 { rect(x + 3, y + 30, 14, 4, col); }
+    if (mask & 16) != 0 { rect(x, y + 18, 4, 13, col); }
+    if (mask & 32) != 0 { rect(x, y + 3, 4, 13, col); }
+    if (mask & 64) != 0 { rect(x + 3, y + 15, 14, 4, col); }
+}
+
+fn reset_trail(trail: &mut Buffer, px: i32, py: i32) {
+    for i in 0..10 {
+        trail.set(i * 2, px);
+        trail.set(i * 2 + 1, py);
+    }
+}
+
+fn push_trail(trail: &mut Buffer, px: i32, py: i32) {
+    let mut i = 9;
+    while i > 0 {
+        trail.set(i * 2, trail.get((i - 1) * 2));
+        trail.set(i * 2 + 1, trail.get((i - 1) * 2 + 1));
+        i -= 1;
+    }
+    trail.set(0, px);
+    trail.set(1, py);
+}
+
+// Predict where the ball will cross the AI paddle column, including top/bottom wall bounces.
+fn predict_ai_y(bx: i32, by: i32, vx: i32, vy: i32) -> i32 {
+    if vx <= 0 { return MID_Y; }
+    let target_x = (RPAD_X - BALL_R) * FP;
+    if bx >= target_x { return clamp(by / FP, PAD_MIN_Y, PAD_MAX_Y); }
+    let steps = (target_x - bx) / vx;
+    let raw_y = by + vy * steps;
+    let min_by = (TOP_Y + BALL_R) * FP;
+    let max_by = (BOT_Y - BALL_R) * FP;
+    let span = max_by - min_by;
+    let period = span * 2;
+    let mut m = (raw_y - min_by) % period;
+    if m < 0 { m += period; }
+    if m > span { m = period - m; }
+    clamp((min_by + m) / FP, PAD_MIN_Y, PAD_MAX_Y)
+}
+
+fn ai_aim_error(level: i32, seed: i32) -> i32 {
+    let mut amp = 14;
+    if level == 1 { amp = 28; }
+    else if level == 3 { amp = 4; }
+    let span = amp * 2 + 1;
+    let mut v = seed % span;
+    if v < 0 { v += span; }
+    v - amp
+}
+
+fn ai_max_speed(level: i32) -> i32 {
+    if level == 1 { return 4; }
+    if level == 3 { return 8; }
+    6
+}
+
+fn trail_color(idx: i32, vx: i32, rally: i32) -> i32 {
+    if rally >= 6 {
+        if idx <= 2 { return 0xffd166; }
+        if idx <= 4 { return 0xff9f1c; }
+        if idx <= 6 { return 0xc95f12; }
+        return 0x5c270c;
+    }
+    if vx >= 0 {
+        if idx <= 2 { return 0x38e8ff; }
+        if idx <= 4 { return 0x0ea5c6; }
+        if idx <= 6 { return 0x0b5873; }
+        return 0x082a40;
+    }
+    if idx <= 2 { return 0xff5cad; }
+    if idx <= 4 { return 0xd6247a; }
+    if idx <= 6 { return 0x7a164c; }
+    0x3a0c2b
+}
+
+fn draw_arena(p_score: i32, a_score: i32, goal_flash: i32, goal_side: i32) {
+    clear(0x050814);
+
+    // Top HUD and bottom control bar chrome.
+    rect(0, 0, 640, 40, 0x0b1224);
+    rect(0, 336, 640, 24, 0x0b1224);
+
+    // Neon top & bottom court rails (glow + bright core).
+    rect(8, 40, 624, 4, 0x163156);
+    rect(8, 41, 624, 2, 0x38bdf8);
+    rect(8, 332, 624, 4, 0x163156);
+    rect(8, 333, 624, 2, 0x38bdf8);
+
+    // Subtle goal-line strips on left and right edges (flash bright on score).
+    let mut left_rail = 0x10283d;
+    let mut right_rail = 0x301028;
+    if goal_flash > 0 && goal_side == 1 { left_rail = 0x00e5ff; }
+    if goal_flash > 0 && goal_side == 2 { right_rail = 0xff2e93; }
+    rect(8, 44, 3, 288, left_rail);
+    rect(629, 44, 3, 288, right_rail);
+
+    // Center court ring and dashed divider.
+    circle(MID_X, MID_Y, 38, 0x142646);
+    circle(MID_X, MID_Y, 36, 0x050814);
+    circle(MID_X, MID_Y, 4, 0x243f6b);
+    for i in 0..14 {
+        let dy = 50 + i * 20;
+        rect(MID_X - 1, dy, 2, 10, 0x1d355b);
+    }
+
+    // Big neon 7-segment scores embedded cleanly in the upper court.
+    let mut p_col = 0x14536e;
+    let mut a_col = 0x5c183f;
+    if goal_flash > 0 && goal_side == 1 { p_col = 0x38f2ff; }
+    if goal_flash > 0 && goal_side == 2 { a_col = 0xff4da6; }
+    draw_seg_digit(252, 58, p_score % 10, p_col);
+    draw_seg_digit(368, 58, a_score % 10, a_col);
+}
+
+fn draw_hud(p_score: i32, a_score: i32, rally: i32, best_rally: i32, ai_level: i32) {
+    // Player score badge (left).
+    rect(12, 7, 118, 26, 0x0e2238);
+    rect(12, 7, 3, 26, 0x00e5ff);
+    text(22, 14, "PLAYER", 0x7ceeff);
+    draw_digit_sm(112, 14, p_score % 10, 0xffffff);
+
+    // Center title & live rally telemetry.
+    text(154, 14, "NEON PONG", 0xf1f6ff);
+    rect(244, 7, 186, 26, 0x101c34);
+    text(254, 14, "RALLY", 0x8ea7c7);
+    let mut rally_col = 0x38e8ff;
+    if rally >= 6 { rally_col = 0xffd166; }
+    draw_num2(302, 14, rally, rally_col);
+    text(334, 14, "BEST", 0x8ea7c7);
+    draw_num2(374, 14, best_rally, 0xc7d8f0);
+    if rally >= 6 {
+        rect(400, 12, 22, 16, 0x4d2d09);
+        text(403, 14, "OD", 0xffd166);
+    }
+
+    // AI difficulty selector pill.
+    rect(442, 7, 74, 26, 0x172542);
+    if ai_level == 1 { text(452, 14, "CHILL", 0x55ead0); }
+    else if ai_level == 2 { text(460, 14, "PRO", 0xffb65f); }
+    else { text(460, 14, "ACE", 0xff4da6); }
+
+    // AI score badge (right).
+    rect(526, 7, 102, 26, 0x291128);
+    rect(625, 7, 3, 26, 0xff2e93);
+    text(536, 14, "AI", 0xff85c0);
+    draw_digit_sm(606, 14, a_score % 10, 0xffffff);
+
+    // Bottom interactive control strip.
+    text(16, 342, "W/S or Click: Move   SPACE: Pause   D: AI   R: Reset   Q/Esc: Exit", 0x9bb3d4);
+}
+
+fn draw_paddle(x: i32, cy: i32, glow: i32, body: i32, core: i32, flash: i32) {
+    let top = cy - PAD_HALF;
+    if flash > 0 {
+        rect(x - 4, top - 3, PAD_W + 8, PAD_HALF * 2 + 6, core);
+    }
+    rect(x - 2, top - 1, PAD_W + 4, PAD_HALF * 2 + 2, glow);
+    rect(x, top, PAD_W, PAD_HALF * 2, body);
+    rect(x + 3, top + 4, 4, PAD_HALF * 2 - 8, core);
+}
+
+fn draw_ball_and_trail(trail: &Buffer, bx: i32, by: i32, vx: i32, rally: i32, serve: i32) {
+    let px = clamp(bx / FP, 12, 628);
+    let py = clamp(by / FP, 50, 326);
+
+    if serve == 0 {
+        let mut i = 9;
+        while i >= 1 {
+            let tx = clamp(trail.get(i * 2), 12, 628);
+            let ty = clamp(trail.get(i * 2 + 1), 50, 326);
+            let mut r = 2;
+            if i <= 3 { r = 4; }
+            else if i <= 6 { r = 3; }
+            circle(tx, ty, r, trail_color(i, vx, rally));
+            i -= 1;
+        }
+    }
+
+    let mut halo = 0x0b5873;
+    let mut mid = 0x38e8ff;
+    if rally >= 6 {
+        halo = 0x8a4b08;
+        mid = 0xffbe0b;
+    } else if vx < 0 {
+        halo = 0x731446;
+        mid = 0xff4da6;
+    }
+    let mut pulse = 0;
+    if serve > 0 && (serve / 6) % 2 == 0 { pulse = 2; }
+    circle(px, py, BALL_R + 4 + pulse, halo);
+    circle(px, py, BALL_R + 1, mid);
+    circle(px, py, BALL_R - 2, 0xffffff);
+}
+
+fn draw_sparks(sx: i32, sy: i32, ttl: i32, col: i32) {
+    if ttl <= 0 { return; }
+    let d = (11 - ttl) * 3;
+    let x1 = clamp(sx + d, 14, 622);
+    let x2 = clamp(sx - d, 14, 622);
+    let y1 = clamp(sy + d, 46, 326);
+    let y2 = clamp(sy - d, 46, 326);
+    rect(x1, y2, 3, 3, col);
+    rect(x1, y1, 3, 3, col);
+    rect(x2, y2, 3, 3, col);
+    rect(x2, y1, 3, 3, col);
+}
+
+fn draw_overlay(paused: bool, winner: i32, p_score: i32, a_score: i32, best_rally: i32) {
+    if winner != 0 {
+        let mut border = 0x00e5ff;
+        if winner == 2 { border = 0xff2e93; }
+        rect(178, 118, 284, 136, border);
+        rect(180, 120, 280, 132, 0x0a1326);
+        if winner == 1 {
+            text(264, 136, "PLAYER WINS!", 0x52f2ff);
+        } else {
+            text(280, 136, "AI WINS!", 0xff66b5);
+        }
+        text(244, 166, "FINAL SCORE", 0x9bb3d4);
+        draw_digit_sm(348, 166, p_score % 10, 0x52f2ff);
+        text(364, 166, "-", 0x9bb3d4);
+        draw_digit_sm(380, 166, a_score % 10, 0xff66b5);
+        text(244, 188, "BEST RALLY", 0x9bb3d4);
+        draw_num2(348, 188, best_rally, 0xffd166);
+        rect(204, 212, 232, 28, border);
+        text(218, 220, "SPACE or Click: Rematch", 0x050814);
+        return;
+    }
+    if paused {
+        rect(208, 136, 224, 102, 0x38bdf8);
+        rect(210, 138, 220, 98, 0x0a1326);
+        text(296, 154, "PAUSED", 0xf1f6ff);
+        rect(226, 178, 188, 26, 0x38bdf8);
+        text(236, 185, "SPACE / Click Resume", 0x050814);
+        text(248, 214, "R: Reset    Q: Exit", 0x9bb3d4);
+    }
+}
+
+fn main() {
+    let mut trail = Buffer::new(20);
+    let mut p_y = MID_Y;
+    let mut p_target = MID_Y;
+    let mut a_y = MID_Y;
+    let mut p_score = 0;
+    let mut a_score = 0;
+    let mut rally = 0;
+    let mut best_rally = 0;
+    let mut ai_level = 2;
+    let mut ai_err = 0;
+    let mut paused = false;
+    let mut winner = 0;
+    let mut serve_timer = 32;
+    let mut serve_dir = 1;
+    let mut bx = MID_X * FP;
+    let mut by = MID_Y * FP;
+    let mut vx = 72;
+    let mut vy = 22;
+    let mut left_flash = 0;
+    let mut right_flash = 0;
+    let mut goal_flash = 0;
+    let mut goal_side = 0;
+    let mut spark_x = MID_X;
+    let mut spark_y = MID_Y;
+    let mut spark_ttl = 0;
+    let mut spark_col = 0x38e8ff;
+    let mut tick = 0;
+    let mut quit = false;
+
+    reset_trail(&mut trail, MID_X, MID_Y);
+    canvas();
+
+    loop {
+        // Drain pending keyboard events for snappy 60 FPS input.
+        let mut drained = 0;
+        while drained < 8 {
+            let ch = key();
+            if ch == 0 { break; }
+            drained += 1;
+            if ch == 'q' || ch == 'Q' || ch == 27 {
+                quit = true;
+                break;
+            }
+            if ch == 'w' || ch == 'W' || ch == 'i' || ch == 'I' {
+                p_target = clamp(p_target - 26, PAD_MIN_Y, PAD_MAX_Y);
+            }
+            if ch == 's' || ch == 'S' || ch == 'k' || ch == 'K' {
+                p_target = clamp(p_target + 26, PAD_MIN_Y, PAD_MAX_Y);
+            }
+            if ch == ' ' {
+                if winner != 0 {
+                    p_score = 0;
+                    a_score = 0;
+                    rally = 0;
+                    winner = 0;
+                    paused = false;
+                    p_y = MID_Y;
+                    p_target = MID_Y;
+                    a_y = MID_Y;
+                    bx = MID_X * FP;
+                    by = MID_Y * FP;
+                    serve_dir = 1;
+                    serve_timer = 30;
+                    goal_flash = 0;
+                    reset_trail(&mut trail, MID_X, MID_Y);
+                } else {
+                    paused = !paused;
+                }
+            }
+            if ch == 'd' || ch == 'D' {
+                ai_level += 1;
+                if ai_level > 3 { ai_level = 1; }
+                ai_err = ai_aim_error(ai_level, tick + clock_ms());
+            }
+            if ch == 'r' || ch == 'R' {
+                p_score = 0;
+                a_score = 0;
+                rally = 0;
+                winner = 0;
+                paused = false;
+                p_y = MID_Y;
+                p_target = MID_Y;
+                a_y = MID_Y;
+                bx = MID_X * FP;
+                by = MID_Y * FP;
+                serve_dir = 1;
+                serve_timer = 30;
+                goal_flash = 0;
+                spark_ttl = 0;
+                reset_trail(&mut trail, MID_X, MID_Y);
+            }
+        }
+        if quit { break; }
+
+        // Mouse controls: click playfield to steer left paddle, or click HUD controls.
+        if click() {
+            let mx = mouse_x();
+            let my = mouse_y();
+            if my < 40 && mx >= 442 && mx < 516 {
+                ai_level += 1;
+                if ai_level > 3 { ai_level = 1; }
+                ai_err = ai_aim_error(ai_level, tick + clock_ms());
+            } else if my >= 336 {
+                if mx >= 184 && mx < 296 {
+                    if winner == 0 { paused = !paused; }
+                } else if mx >= 296 && mx < 368 {
+                    ai_level += 1;
+                    if ai_level > 3 { ai_level = 1; }
+                    ai_err = ai_aim_error(ai_level, tick + clock_ms());
+                } else if mx >= 368 && mx < 454 {
+                    p_score = 0;
+                    a_score = 0;
+                    rally = 0;
+                    winner = 0;
+                    paused = false;
+                    p_y = MID_Y;
+                    p_target = MID_Y;
+                    a_y = MID_Y;
+                    bx = MID_X * FP;
+                    by = MID_Y * FP;
+                    serve_dir = 1;
+                    serve_timer = 30;
+                    goal_flash = 0;
+                    reset_trail(&mut trail, MID_X, MID_Y);
+                } else if mx >= 454 {
+                    break;
+                }
+            } else if winner != 0 {
+                p_score = 0;
+                a_score = 0;
+                rally = 0;
+                winner = 0;
+                paused = false;
+                p_y = MID_Y;
+                p_target = MID_Y;
+                a_y = MID_Y;
+                bx = MID_X * FP;
+                by = MID_Y * FP;
+                serve_dir = 1;
+                serve_timer = 30;
+                goal_flash = 0;
+                reset_trail(&mut trail, MID_X, MID_Y);
+            } else if paused {
+                paused = false;
+            } else {
+                p_target = clamp(my, PAD_MIN_Y, PAD_MAX_Y);
+            }
+        }
+
+        if !paused && winner == 0 {
+            tick += 1;
+            if left_flash > 0 { left_flash -= 1; }
+            if right_flash > 0 { right_flash -= 1; }
+            if goal_flash > 0 { goal_flash -= 1; }
+            if spark_ttl > 0 { spark_ttl -= 1; }
+
+            // Smooth player paddle tracking toward p_target.
+            let p_diff = p_target - p_y;
+            if p_diff > 9 { p_y += 9; }
+            else if p_diff < -9 { p_y -= 9; }
+            else { p_y = p_target; }
+            p_y = clamp(p_y, PAD_MIN_Y, PAD_MAX_Y);
+
+            // Smart AI right paddle: predictive trajectory with smooth speed cap.
+            let mut ai_goal = MID_Y;
+            let mut ai_spd = ai_max_speed(ai_level);
+            if serve_timer == 0 && vx > 0 {
+                ai_goal = clamp(predict_ai_y(bx, by, vx, vy) + ai_err, PAD_MIN_Y, PAD_MAX_Y);
+            } else {
+                ai_spd = ai_spd / 2 + 1;
+            }
+            let a_diff = ai_goal - a_y;
+            if a_diff > ai_spd { a_y += ai_spd; }
+            else if a_diff < -ai_spd { a_y -= ai_spd; }
+            else { a_y = ai_goal; }
+            a_y = clamp(a_y, PAD_MIN_Y, PAD_MAX_Y);
+
+            if serve_timer > 0 {
+                serve_timer -= 1;
+                if serve_timer == 0 {
+                    let seed = (clock_ms() + tick * 17 + (p_score + a_score) * 31) & 0x7fff;
+                    let mut sy = (seed % 41) - 20;
+                    if iabs(sy) < 10 {
+                        if sy < 0 { sy = -14; } else { sy = 14; }
+                    }
+                    let base_spd = 74;
+                    let sx = isqrt(base_spd * base_spd - sy * sy);
+                    vx = sx * serve_dir;
+                    vy = sy;
+                    ai_err = ai_aim_error(ai_level, seed + 53);
+                }
+            } else {
+                // Two half-steps prevent high-speed paddle tunneling.
+                let min_by = (TOP_Y + BALL_R) * FP;
+                let max_by = (BOT_Y - BALL_R) * FP;
+                let l_face = (LPAD_X + PAD_W + BALL_R) * FP;
+                let l_back = (LPAD_X - BALL_R) * FP;
+                let r_face = (RPAD_X - BALL_R) * FP;
+                let r_back = (RPAD_X + PAD_W + BALL_R) * FP;
+
+                for sub in 0..2 {
+                    bx += vx / 2;
+                    by += vy / 2;
+
+                    // Top and bottom neon rail reflections.
+                    if by < min_by {
+                        by = min_by + (min_by - by);
+                        if vy < 0 { vy = -vy; }
+                        spark_x = bx / FP;
+                        spark_y = TOP_Y + 3;
+                        spark_ttl = 7;
+                        spark_col = 0x38bdf8;
+                    } else if by > max_by {
+                        by = max_by - (by - max_by);
+                        if vy > 0 { vy = -vy; }
+                        spark_x = bx / FP;
+                        spark_y = BOT_Y - 3;
+                        spark_ttl = 7;
+                        spark_col = 0x38bdf8;
+                    }
+
+                    // Left paddle (Player) collision with angle spin and rally speed-up.
+                    if vx < 0 && bx <= l_face && bx >= l_back {
+                        let rel = by - p_y * FP;
+                        if iabs(rel) <= (PAD_HALF + BALL_R + 2) * FP {
+                            rally += 1;
+                            if rally > best_rally { best_rally = rally; }
+                            let mut spd = 74 + rally * 7;
+                            if spd > 184 { spd = 184; }
+                            let cl_rel = clamp(rel, -512, 512);
+                            let mut new_vy = cl_rel * spd * 3 / 2048;
+                            if iabs(new_vy) < 12 {
+                                if (tick & 1) == 0 { new_vy = 14; } else { new_vy = -14; }
+                            }
+                            let mut new_vx = isqrt(spd * spd - new_vy * new_vy);
+                            if new_vx < 48 { new_vx = 48; }
+                            vx = new_vx;
+                            vy = new_vy;
+                            bx = l_face + FP;
+                            left_flash = 8;
+                            spark_x = LPAD_X + PAD_W + 2;
+                            spark_y = by / FP;
+                            spark_ttl = 10;
+                            spark_col = 0x52f2ff;
+                            ai_err = ai_aim_error(ai_level, tick * 19 + rally * 43 + clock_ms());
+                        }
+                    }
+
+                    // Right paddle (AI) collision with angle spin and rally speed-up.
+                    if vx > 0 && bx >= r_face && bx <= r_back {
+                        let rel = by - a_y * FP;
+                        if iabs(rel) <= (PAD_HALF + BALL_R + 2) * FP {
+                            rally += 1;
+                            if rally > best_rally { best_rally = rally; }
+                            let mut spd = 74 + rally * 7;
+                            if spd > 184 { spd = 184; }
+                            let cl_rel = clamp(rel, -512, 512);
+                            let mut new_vy = cl_rel * spd * 3 / 2048;
+                            if iabs(new_vy) < 12 {
+                                if (tick & 1) == 0 { new_vy = -14; } else { new_vy = 14; }
+                            }
+                            let mut new_vx = isqrt(spd * spd - new_vy * new_vy);
+                            if new_vx < 48 { new_vx = 48; }
+                            vx = -new_vx;
+                            vy = new_vy;
+                            bx = r_face - FP;
+                            right_flash = 8;
+                            spark_x = RPAD_X - 2;
+                            spark_y = by / FP;
+                            spark_ttl = 10;
+                            spark_col = 0xff66b5;
+                        }
+                    }
+                }
+
+                push_trail(&mut trail, bx / FP, by / FP);
+
+                // Check goals.
+                if bx < 10 * FP {
+                    a_score += 1;
+                    rally = 0;
+                    goal_flash = 28;
+                    goal_side = 2;
+                    bx = MID_X * FP;
+                    by = MID_Y * FP;
+                    serve_dir = -1;
+                    serve_timer = 36;
+                    reset_trail(&mut trail, MID_X, MID_Y);
+                    if a_score >= WIN_SCORE { winner = 2; }
+                } else if bx > 630 * FP {
+                    p_score += 1;
+                    rally = 0;
+                    goal_flash = 28;
+                    goal_side = 1;
+                    bx = MID_X * FP;
+                    by = MID_Y * FP;
+                    serve_dir = 1;
+                    serve_timer = 36;
+                    reset_trail(&mut trail, MID_X, MID_Y);
+                    if p_score >= WIN_SCORE { winner = 1; }
+                }
+            }
+        }
+
+        // Render full neon frame (strictly <= 110 draw calls, well under 512).
+        draw_arena(p_score, a_score, goal_flash, goal_side);
+        draw_hud(p_score, a_score, rally, best_rally, ai_level);
+        draw_paddle(LPAD_X, p_y, 0x0b526b, 0x00d8f5, 0xcafaff, left_flash);
+        draw_paddle(RPAD_X, a_y, 0x6b1240, 0xff2e93, 0xffd1e8, right_flash);
+        draw_ball_and_trail(&trail, bx, by, vx, rally, serve_timer);
+        draw_sparks(spark_x, spark_y, spark_ttl, spark_col);
+        if serve_timer > 0 && winner == 0 && !paused {
+            if goal_flash > 0 && goal_side == 1 {
+                text(268, 128, "PLAYER POINT!", 0x52f2ff);
+            } else if goal_flash > 0 && goal_side == 2 {
+                text(284, 128, "AI POINT!", 0xff66b5);
+            } else {
+                text(292, 128, "READY...", 0x9bb3d4);
+            }
+        }
+        draw_overlay(paused, winner, p_score, a_score, best_rally);
+        show();
+        sleep(16);
+    }
+}

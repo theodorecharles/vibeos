@@ -1,0 +1,473 @@
+// Launch this example with  vibe run /share/life.vibe
+// Controls: SPACE pause/resume, N step, C clear, G glider gun,
+//           P cycle presets, S speed, Q or Esc exit. Click cells to toggle.
+
+fn idx(x: i32, y: i32) -> i32 {
+    y * 44 + x
+}
+
+fn cell_color(age: i32) -> i32 {
+    if age <= 1 { return 0x9bf6ff; }
+    if age <= 3 { return 0x38d9a9; }
+    if age <= 8 { return 0x22b8cf; }
+    0x4c8bf5
+}
+
+fn clear_grid(grid: &mut Buffer) {
+    for i in 0..grid.len() {
+        grid.set(i, 0);
+    }
+}
+
+fn copy_grid(src: &Buffer, dst: &mut Buffer) {
+    for i in 0..src.len() {
+        dst.set(i, src.get(i));
+    }
+}
+
+fn count_alive(grid: &Buffer) -> i32 {
+    let mut total = 0;
+    for i in 0..grid.len() {
+        if grid.get(i) > 0 {
+            total += 1;
+        }
+    }
+    total
+}
+
+// Gosper's Glider Gun at (2, 2) paired with an Eater 1 at (39, 25) so the
+// stream runs cleanly forever on the 44x30 toroidal board.
+fn load_gun(grid: &mut Buffer) {
+    for i in 0..grid.len() {
+        grid.set(i, 0);
+    }
+    let ox = 2;
+    let oy = 2;
+    // Left block
+    grid.set(idx(ox + 0, oy + 4), 1);
+    grid.set(idx(ox + 0, oy + 5), 1);
+    grid.set(idx(ox + 1, oy + 4), 1);
+    grid.set(idx(ox + 1, oy + 5), 1);
+    // Left shuttle
+    grid.set(idx(ox + 10, oy + 4), 1);
+    grid.set(idx(ox + 10, oy + 5), 1);
+    grid.set(idx(ox + 10, oy + 6), 1);
+    grid.set(idx(ox + 11, oy + 3), 1);
+    grid.set(idx(ox + 11, oy + 7), 1);
+    grid.set(idx(ox + 12, oy + 2), 1);
+    grid.set(idx(ox + 12, oy + 8), 1);
+    grid.set(idx(ox + 13, oy + 2), 1);
+    grid.set(idx(ox + 13, oy + 8), 1);
+    grid.set(idx(ox + 14, oy + 5), 1);
+    grid.set(idx(ox + 15, oy + 3), 1);
+    grid.set(idx(ox + 15, oy + 7), 1);
+    grid.set(idx(ox + 16, oy + 4), 1);
+    grid.set(idx(ox + 16, oy + 5), 1);
+    grid.set(idx(ox + 16, oy + 6), 1);
+    grid.set(idx(ox + 17, oy + 5), 1);
+    // Right shuttle
+    grid.set(idx(ox + 20, oy + 2), 1);
+    grid.set(idx(ox + 20, oy + 3), 1);
+    grid.set(idx(ox + 20, oy + 4), 1);
+    grid.set(idx(ox + 21, oy + 2), 1);
+    grid.set(idx(ox + 21, oy + 3), 1);
+    grid.set(idx(ox + 21, oy + 4), 1);
+    grid.set(idx(ox + 22, oy + 1), 1);
+    grid.set(idx(ox + 22, oy + 5), 1);
+    grid.set(idx(ox + 24, oy + 0), 1);
+    grid.set(idx(ox + 24, oy + 1), 1);
+    grid.set(idx(ox + 24, oy + 5), 1);
+    grid.set(idx(ox + 24, oy + 6), 1);
+    // Right block
+    grid.set(idx(ox + 34, oy + 2), 1);
+    grid.set(idx(ox + 34, oy + 3), 1);
+    grid.set(idx(ox + 35, oy + 2), 1);
+    grid.set(idx(ox + 35, oy + 3), 1);
+    // Eater 1 (fishhook) absorbs outgoing gliders cleanly.
+    let ex = 39;
+    let ey = 25;
+    grid.set(idx(ex + 0, ey + 0), 1);
+    grid.set(idx(ex + 1, ey + 0), 1);
+    grid.set(idx(ex + 0, ey + 1), 1);
+    grid.set(idx(ex + 2, ey + 1), 1);
+    grid.set(idx(ex + 2, ey + 2), 1);
+    grid.set(idx(ex + 2, ey + 3), 1);
+    grid.set(idx(ex + 3, ey + 3), 1);
+}
+
+// Period-3 symmetric Pulsar centered on the board.
+fn load_pulsar(grid: &mut Buffer) {
+    for i in 0..grid.len() {
+        grid.set(i, 0);
+    }
+    let cx = 22;
+    let cy = 15;
+    for q in 0..4 {
+        let mut sx = 1;
+        let mut sy = 1;
+        if q == 1 || q == 3 { sx = -1; }
+        if q == 2 || q == 3 { sy = -1; }
+        for k in 2..5 {
+            grid.set(idx(cx + sx * k, cy + sy * 1), 1);
+            grid.set(idx(cx + sx * 1, cy + sy * k), 1);
+            grid.set(idx(cx + sx * 6, cy + sy * k), 1);
+            grid.set(idx(cx + sx * k, cy + sy * 6), 1);
+        }
+    }
+}
+
+// Classic R-pentomino methuselah evolves chaotically for over 1,000 steps.
+fn load_rpentomino(grid: &mut Buffer) {
+    for i in 0..grid.len() {
+        grid.set(i, 0);
+    }
+    let cx = 21;
+    let cy = 14;
+    grid.set(idx(cx + 1, cy + 0), 1);
+    grid.set(idx(cx + 2, cy + 0), 1);
+    grid.set(idx(cx + 0, cy + 1), 1);
+    grid.set(idx(cx + 1, cy + 1), 1);
+    grid.set(idx(cx + 1, cy + 2), 1);
+}
+
+// Three rightward Lightweight Spaceships (LWSS) cruising in staggered lanes.
+fn load_fleet(grid: &mut Buffer) {
+    for i in 0..grid.len() {
+        grid.set(i, 0);
+    }
+    for s in 0..3 {
+        let ox = 4 + s * 12;
+        let oy = 4 + s * 9;
+        grid.set(idx(ox + 0, oy + 0), 1);
+        grid.set(idx(ox + 3, oy + 0), 1);
+        grid.set(idx(ox + 4, oy + 1), 1);
+        grid.set(idx(ox + 0, oy + 2), 1);
+        grid.set(idx(ox + 4, oy + 2), 1);
+        grid.set(idx(ox + 1, oy + 3), 1);
+        grid.set(idx(ox + 2, oy + 3), 1);
+        grid.set(idx(ox + 3, oy + 3), 1);
+        grid.set(idx(ox + 4, oy + 3), 1);
+    }
+}
+
+// Advance one Conway generation (B3/S23) with toroidal wrap and cell aging.
+fn step_life(cur: &Buffer, next: &mut Buffer) -> i32 {
+    let mut alive = 0;
+    for y in 0..30 {
+        let ym = (y + 29) % 30;
+        let yp = (y + 1) % 30;
+        let r0 = ym * 44;
+        let r1 = y * 44;
+        let r2 = yp * 44;
+        for x in 0..44 {
+            let xm = (x + 43) % 44;
+            let xp = (x + 1) % 44;
+            let mut nb = 0;
+            if cur.get(r0 + xm) > 0 { nb += 1; }
+            if cur.get(r0 + x) > 0 { nb += 1; }
+            if cur.get(r0 + xp) > 0 { nb += 1; }
+            if cur.get(r1 + xm) > 0 { nb += 1; }
+            if cur.get(r1 + xp) > 0 { nb += 1; }
+            if cur.get(r2 + xm) > 0 { nb += 1; }
+            if cur.get(r2 + x) > 0 { nb += 1; }
+            if cur.get(r2 + xp) > 0 { nb += 1; }
+            let age = cur.get(r1 + x);
+            let mut next_age = 0;
+            if age > 0 {
+                if nb == 2 || nb == 3 {
+                    next_age = age + 1;
+                    if next_age > 255 { next_age = 255; }
+                }
+            } else if nb == 3 {
+                next_age = 1;
+            }
+            next.set(r1 + x, next_age);
+            if next_age > 0 {
+                alive += 1;
+            }
+        }
+    }
+    alive
+}
+
+fn draw_digit(x: i32, y: i32, d: i32, col: i32) {
+    if d == 0 { text(x, y, "0", col); return; }
+    if d == 1 { text(x, y, "1", col); return; }
+    if d == 2 { text(x, y, "2", col); return; }
+    if d == 3 { text(x, y, "3", col); return; }
+    if d == 4 { text(x, y, "4", col); return; }
+    if d == 5 { text(x, y, "5", col); return; }
+    if d == 6 { text(x, y, "6", col); return; }
+    if d == 7 { text(x, y, "7", col); return; }
+    if d == 8 { text(x, y, "8", col); return; }
+    text(x, y, "9", col);
+}
+
+fn draw_num(x: i32, y: i32, mut val: i32, digits: i32, col: i32) {
+    if val < 0 { val = 0; }
+    let mut div = 1;
+    for k in 1..digits {
+        div *= 10;
+    }
+    let max_val = div * 10 - 1;
+    if val > max_val { val = max_val; }
+    let mut started = false;
+    let mut pos = x;
+    for i in 0..digits {
+        let d = (val / div) % 10;
+        if d != 0 || started || i == digits - 1 {
+            draw_digit(pos, y, d, col);
+            started = true;
+        }
+        if div > 1 { div /= 10; }
+        pos += 8;
+    }
+}
+
+// Render the 44x30 board. Uses individual age-colored cells up to 260 live
+// cells, and falls back to horizontal run-length spans on dense boards to
+// stay well within VibeOS's 512 drawing-operations-per-frame limit.
+fn draw_board(grid: &Buffer, alive: i32) {
+    clear(0x0b1220);
+    text(14, 8, "CONWAY'S GAME OF LIFE", 0xf1f6ff);
+    rect(12, 28, 444, 304, 0x22354f);
+    rect(14, 30, 440, 300, 0x070d18);
+
+    // Subtle 5-cell guide lines (8 vertical + 5 horizontal = 13 draws).
+    for gx in 1..9 {
+        rect(14 + gx * 50, 30, 1, 300, 0x101c2f);
+    }
+    for gy in 1..6 {
+        rect(14, 30 + gy * 50, 440, 1, 0x101c2f);
+    }
+
+    if alive <= 260 {
+        for y in 0..30 {
+            let row = y * 44;
+            let py = 31 + y * 10;
+            for x in 0..44 {
+                let age = grid.get(row + x);
+                if age > 0 {
+                    rect(15 + x * 10, py, 8, 8, cell_color(age));
+                }
+            }
+        }
+    } else {
+        let mut drawn = 0;
+        for y in 0..30 {
+            let row = y * 44;
+            let py = 31 + y * 10;
+            let mut x = 0;
+            while x < 44 && drawn < 260 {
+                if grid.get(row + x) > 0 {
+                    let start = x;
+                    while x < 44 {
+                        if grid.get(row + x) == 0 { break; }
+                        x += 1;
+                    }
+                    let span = x - start;
+                    rect(15 + start * 10, py, span * 10 - 2, 8, 0x38d9a9);
+                    drawn += 1;
+                } else {
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    text(14, 340, "Click board to toggle cells   Toroidal 44x30", 0x6f89ab);
+}
+
+fn draw_panel(gen: i32, alive: i32, paused: bool, pattern: i32, speed: i32) {
+    // Status pill aligned to the right edge of the board.
+    if paused {
+        rect(376, 6, 78, 17, 0x3c2e16);
+        text(391, 9, "PAUSED", 0xffb65f);
+    } else {
+        rect(376, 6, 78, 17, 0x11362c);
+        text(387, 9, "RUNNING", 0x38d9a9);
+    }
+
+    // Sidebar frame and header.
+    rect(468, 0, 172, 360, 0x101a2d);
+    rect(468, 0, 1, 360, 0x22354f);
+    text(480, 12, "L I F E", 0xffffff);
+    text(596, 12, "VIBE", 0x38d9a9);
+
+    // Live generation and population telemetry.
+    rect(480, 34, 148, 52, 0x16243b);
+    text(490, 42, "GEN", 0x8ea7c7);
+    draw_num(578, 42, gen, 5, 0xf1f6ff);
+    text(490, 64, "ALIVE", 0x8ea7c7);
+    draw_num(586, 64, alive, 4, 0x38d9a9);
+
+    // Pause / Resume primary button.
+    if paused {
+        rect(480, 98, 148, 28, 0xffb65f);
+        text(490, 106, "SPACE  Resume", 0x0b1220);
+    } else {
+        rect(480, 98, 148, 28, 0x38d9a9);
+        text(490, 106, "SPACE  Pause", 0x0b1220);
+    }
+
+    // Step and Clear controls.
+    rect(480, 132, 148, 28, 0x1b2c47);
+    text(490, 140, "N      Step +1", 0xe8f2ff);
+    rect(480, 166, 148, 28, 0x1b2c47);
+    text(490, 174, "C      Clear", 0xe8f2ff);
+
+    // Glider Gun quick-load button.
+    let mut gun_bg = 0x1b2c47;
+    if pattern == 1 { gun_bg = 0x253b5e; }
+    rect(480, 200, 148, 28, gun_bg);
+    if pattern == 1 { rect(480, 200, 3, 28, 0x38d9a9); }
+    text(490, 208, "G    Glider Gun", 0xe8f2ff);
+
+    // Preset selector.
+    rect(480, 234, 148, 28, 0x1b2c47);
+    text(490, 242, "P  Preset", 0xe8f2ff);
+    if pattern == 0 { text(572, 242, "Custom", 0xffb65f); }
+    if pattern == 1 { text(596, 242, "Gun", 0x38d9a9); }
+    if pattern == 2 { text(572, 242, "Pulsar", 0x38d9a9); }
+    if pattern == 3 { text(572, 242, "R-Pent", 0x38d9a9); }
+    if pattern == 4 { text(580, 242, "Fleet", 0x38d9a9); }
+
+    // Speed selector.
+    rect(480, 268, 148, 28, 0x1b2c47);
+    text(490, 276, "S  Speed", 0xe8f2ff);
+    if speed == 1 { text(604, 276, "1x", 0x38d9a9); }
+    if speed == 2 { text(604, 276, "2x", 0x38d9a9); }
+    if speed == 3 { text(604, 276, "3x", 0x38d9a9); }
+
+    // Exit hint and cell age legend.
+    rect(480, 306, 148, 1, 0x22354f);
+    text(484, 316, "Q / ESC  Exit", 0x95afce);
+    rect(484, 340, 8, 8, 0x9bf6ff);
+    text(496, 338, "New", 0x6f89ab);
+    rect(530, 340, 8, 8, 0x38d9a9);
+    text(542, 338, "Mid", 0x6f89ab);
+    rect(576, 340, 8, 8, 0x4c8bf5);
+    text(588, 338, "Old", 0x6f89ab);
+}
+
+fn ticks_per_step(speed: i32) -> i32 {
+    if speed == 1 { return 12; }
+    if speed == 3 { return 4; }
+    6
+}
+
+fn main() {
+    let mut cur = Buffer::new(1320);
+    let mut next = Buffer::new(1320);
+    load_gun(&mut cur);
+    let mut alive = count_alive(&cur);
+    let mut gen = 0;
+    let mut paused = false;
+    let mut pattern = 1;
+    let mut speed = 2;
+    let mut tick = 0;
+    let mut dirty = true;
+
+    canvas();
+    loop {
+        let mut ch = key();
+        if click() {
+            let mx = mouse_x();
+            let my = mouse_y();
+            if mx >= 14 && mx < 454 && my >= 30 && my < 330 {
+                let gx = (mx - 14) / 10;
+                let gy = (my - 30) / 10;
+                let cell = idx(gx, gy);
+                if cur.get(cell) > 0 {
+                    cur.set(cell, 0);
+                    alive -= 1;
+                } else {
+                    cur.set(cell, 1);
+                    alive += 1;
+                }
+                pattern = 0;
+                dirty = true;
+            } else if mx >= 480 && mx < 628 {
+                if my >= 98 && my < 126 { ch = ' '; }
+                if my >= 132 && my < 160 { ch = 'n'; }
+                if my >= 166 && my < 194 { ch = 'c'; }
+                if my >= 200 && my < 228 { ch = 'g'; }
+                if my >= 234 && my < 262 { ch = 'p'; }
+                if my >= 268 && my < 296 { ch = 's'; }
+                if my >= 310 && my < 334 { ch = 'q'; }
+            }
+        }
+
+        // Escape cancels via the canvas kernel handler; also exit cleanly on Q or ASCII Esc.
+        if ch == 'q' || ch == 'Q' || ch == 27 { break; }
+        if ch == ' ' {
+            paused = !paused;
+            tick = 0;
+            dirty = true;
+        }
+        if ch == 'n' || ch == 'N' || ch == '.' {
+            paused = true;
+            alive = step_life(&cur, &mut next);
+            copy_grid(&next, &mut cur);
+            gen += 1;
+            tick = 0;
+            dirty = true;
+        }
+        if ch == 'c' || ch == 'C' {
+            clear_grid(&mut cur);
+            alive = 0;
+            gen = 0;
+            paused = true;
+            pattern = 0;
+            tick = 0;
+            dirty = true;
+        }
+        if ch == 'g' || ch == 'G' {
+            load_gun(&mut cur);
+            alive = count_alive(&cur);
+            gen = 0;
+            paused = false;
+            pattern = 1;
+            tick = 0;
+            dirty = true;
+        }
+        if ch == 'p' || ch == 'P' {
+            pattern += 1;
+            if pattern > 4 { pattern = 1; }
+            if pattern == 1 { load_gun(&mut cur); }
+            else if pattern == 2 { load_pulsar(&mut cur); }
+            else if pattern == 3 { load_rpentomino(&mut cur); }
+            else { load_fleet(&mut cur); }
+            alive = count_alive(&cur);
+            gen = 0;
+            paused = false;
+            tick = 0;
+            dirty = true;
+        }
+        if ch == 's' || ch == 'S' {
+            speed += 1;
+            if speed > 3 { speed = 1; }
+            tick = 0;
+            dirty = true;
+        }
+
+        if !paused {
+            tick += 1;
+            if tick >= ticks_per_step(speed) {
+                alive = step_life(&cur, &mut next);
+                copy_grid(&next, &mut cur);
+                gen += 1;
+                tick = 0;
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            draw_board(&cur, alive);
+            draw_panel(gen, alive, paused, pattern, speed);
+            show();
+            dirty = false;
+        }
+        sleep(20);
+    }
+}

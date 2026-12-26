@@ -1,4 +1,8 @@
 #include "doom/platform.h"
+#include "net/net.h"
+#include "net/picture.h"
+#include "audio.h"
+#include "net/sshd.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -18,17 +22,26 @@ typedef int i32;
 #define FONT_W 8
 #define FONT_H 12
 #define TERM_COLS 96
-#define TERM_ROWS 46
+#define TERM_ROWS 256
 #define INPUT_MAX 128
 
+static unsigned fs_account;
 #define FS_START_LBA 2048u
-#define FS_SUPER_LBA FS_START_LBA
-#define FS_DIR_LBA (FS_START_LBA + 1u)
+#define FS_VOLUME_COUNT 3u
+#define FS_EXTRA_LBA 2600u
+#define FS_SUPER_LBA (fs_account ? FS_EXTRA_LBA + (fs_account - 1u) * (1u + FS_DIR_SECTORS) : FS_START_LBA)
+#define FS_DIR_LBA (FS_SUPER_LBA + 1u)
 #define FS_DIR_SECTORS 8u
 #define FS_MAX_NODES 64
 #define FS_NAME_MAX 27
-#define FS_SLOT_SECTORS 8u
-#define FS_DATA_LBA (FS_DIR_LBA + FS_DIR_SECTORS)
+#define FS_LEGACY_SECTORS 8u
+#define FS_SLOT_SECTORS 128u
+/* Each account owns two copy-on-write banks, between DOOM and AppFS. */
+#define FS_BANK_LBA 212992u
+#define FS_BANK_SECTORS (FS_MAX_NODES * FS_SLOT_SECTORS)
+#define FS_USER_BANK (FS_BANK_LBA + fs_account * 2u * FS_BANK_SECTORS)
+/* The original volume alone may contain legacy 4 KiB file data. */
+#define FS_DATA_LBA (FS_START_LBA + 1u + FS_DIR_SECTORS)
 #define FS_FILE_MAX (FS_SLOT_SECTORS * 512u)
 #define FS_ROOT 0
 #define FS_TYPE_FILE 1
@@ -55,20 +68,27 @@ typedef int i32;
 #define KEY_F10 1018
 #define KEY_F11 1019
 #define KEY_CLOSE 1020
+#define KEY_HOME 1021
+#define KEY_END 1022
+#define KEY_DELETE 1023
+#define KEY_PGUP 1024
+#define KEY_PGDOWN 1025
 
-#define MAX_WINDOWS 6
+#define MAX_WINDOWS 8
 #define APP_TERMINAL 1
 #define APP_FILES 2
 #define APP_EDITOR 3
 #define APP_SETTINGS 4
 #define APP_SYSTEM 5
 #define APP_ABOUT 6
+#define APP_BROWSER 7
+#define APP_DOOM 8
 
 #define TASKBAR_H 38
 #define TITLEBAR_H 24
 #define WM_TOP 38
 #define WM_GAP 8
-#define WM_SETTINGS_COUNT 6
+#define WM_SETTINGS_COUNT 12
 #define WM_FILE_ROW 18
 #define WM_RESIZE_LEFT 1
 #define WM_RESIZE_RIGHT 2
@@ -76,9 +96,10 @@ typedef int i32;
 #define WM_RESIZE_BOTTOM 8
 #define MENU_W 220
 #define MENU_H 250
-#define MENU_ITEMS 8
+#define MENU_ITEMS 16
 #define DIRTY_FULL 1
 #define DIRTY_CURSOR 2
+#define DIRTY_MOTION 4
 
 #define RGB(r, g, b) ((((u32)(r)) << 16) | (((u32)(g)) << 8) | ((u32)(b)))
 
@@ -109,6 +130,7 @@ struct Window {
     u8 maximized;
     u8 closed;
     u8 snapped;
+    u8 workspace;
     int x;
     int y;
     int w;
@@ -136,19 +158,24 @@ static int doom_memory_ready;
 static u32 frame_count, frame_time_ms, presented_kib, doom_frame_count;
 static u32 doom_sample_ms, doom_sample_frames, doom_fps;
 static int frame_invalid = 1;
+static int desktop_gpu, gpu_paint_layer, gpu_staging_ready;
 static int clip_x, clip_y, clip_right, clip_bottom;
 static int paint_x, paint_y, paint_right = MAX_SCREEN_W, paint_bottom = MAX_SCREEN_H;
 static int damage_x, damage_y, damage_right = MAX_SCREEN_W, damage_bottom = MAX_SCREEN_H;
-static int doom_suspended;
+static int doom_suspended, doom_windowed, doom_view_transition;
+static void draw_game_window(struct Window *w);
 static int keyboard_alt, keyboard_shift, keyboard_ctrl, keyboard_extended;
 static void doom_launch(void);
+static void activity_note(const char *message);
 static void cmd_video(void);
 static void cmd_perf(void);
+static int pacing_bench_active(void);
 static void cmd_free(void);
 unsigned int platform_ticks_ms(void) { return timer_ms; }
 
 static char term[TERM_ROWS][TERM_COLS + 1];
 static int term_row;
+static int term_origin;
 static int term_col;
 static char input[INPUT_MAX];
 static int input_len;
@@ -167,8 +194,15 @@ static int shell_capture_depth;
 static char *shell_output_capture;
 static u32 shell_output_size;
 static int shell_output_overflow;
+static int login_active, keyboard_caps, lock_requested;
+static int login_pointer(int x, int y, int pressed);
 static int app_menu_open;
+static int tray_open;
 static int menu_index;
+static int menu_scroll;
+static char menu_search[24];
+static int current_workspace;
+static int switch_order[MAX_WINDOWS], switch_count, switch_position;
 static struct Window windows[MAX_WINDOWS];
 static int active_window;
 static int next_z;
@@ -182,11 +216,59 @@ static int editor_preferred_col = -1;
 static int editor_dirty;
 static char editor_path[128];
 static char editor_buf[FS_FILE_MAX + 1];
+static char desktop_clipboard[FS_FILE_MAX + 1];
+static int editor_anchor = -1;
+static int editor_scroll_row;
+static int editor_follow_cursor = 1;
+static int editor_finding, find_selected;
+static char editor_find[64];
+static int term_scroll_rows;
+static const char *editor_status;
+/* A decision stays attached to the editor when the user switches windows. */
+#define EDITOR_NO_ACTION -2
+#define EDITOR_CLOSE -1
+static int editor_pending = EDITOR_NO_ACTION;
+static int editor_choice;
+struct EditSnapshot {
+    char text[FS_FILE_MAX + 1];
+    int cursor;
+    int anchor;
+};
+#define EDIT_HISTORY 6
+static struct EditSnapshot editor_history[EDIT_HISTORY];
+static int edit_first, edit_count, edit_position;
+static char editor_saved_text[FS_FILE_MAX + 1];
+static char editor_disk_text[FS_FILE_MAX + 1];
 static int settings_selection;
 static int setting_accent;
 static int setting_wallpaper;
 static int setting_shadows = 1;
 static int setting_edge_snap = 1;
+static int fs_verify_writes;
+static u32 fs_write_ops, fs_read_ops;
+static int fs_verify_sector_written(u32 lba, const void *expected);
+#if !__STDC_HOSTED__
+static int a11y_high_contrast, a11y_bold_text, a11y_reduced_motion;
+static int a11y_sticky_keys, a11y_sticky_shift, a11y_sticky_ctrl, a11y_sticky_alt;
+static int studio_opening;
+static void studio_reset_to_help(void);
+static void studio_open(int which);
+static void dmesg_log(const char *msg);
+static int klog_format_proc(char *buf, int cap, int min_level, int tag_filter);
+static int telem_format_proc(char *buf, int cap);
+static int mixer_proc_format(char *buf, int cap);
+static int vpkg_proc_format(char *buf, int cap);
+static void klog_emit(int level, int tag, const char *msg);
+static void klog_shell_cmd(int argc, char **argv);
+static void telemetry_shell_cmd(int argc, char **argv);
+static void debug_shell_cmd(int argc, char **argv);
+static void theme_shell_cmd(int argc, char **argv);
+static void font_shell_cmd(int argc, char **argv);
+static void wallpaper_shell_cmd(int argc, char **argv);
+static void mixer_shell_cmd(int argc, char **argv);
+static void vpkg_shell_cmd(int argc, char **argv);
+static void cmd_sshd(int argc, char **argv);
+#endif
 static int wm_desktop_mask;
 static int files_scroll;
 static int drag_edges;
@@ -202,9 +284,14 @@ static int cursor_drawn_x, cursor_drawn_y;
 static int mouse_buttons;
 static int mouse_prev_buttons;
 static int mouse_packet_index;
-static u8 mouse_packet[3];
+static u8 mouse_packet[4];
+static int mouse_has_wheel;
+static int ui_hover_x = -1;
+static int ui_hover_y = -1;
+static u32 ui_blink_ms __attribute__((unused));
 static int drag_window;
 static int drag_mode;
+static int snap_preview;
 static int drag_origin_x;
 static int drag_origin_y;
 static int drag_start_x;
@@ -239,6 +326,67 @@ static inline u16 inw(u16 port)
     return value;
 }
 
+static inline u32 inl(u16 port)
+{
+    u32 value;
+    __asm__ volatile ("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outl(u16 port, u32 value)
+{
+    __asm__ volatile ("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+/* VMware absolute mouse (also emulated by QEMU -device vmmouse).
+   Gives host-locked absolute coordinates so guest and host cursors
+   always line up edge-to-edge. Falls back to relative PS/2. */
+#define VMMOUSE_PORT 0x5658u
+#define VMMOUSE_MAGIC 0x564D5868u
+#define VMMOUSE_CMD_DATA 39u
+#define VMMOUSE_CMD_STATUS 40u
+#define VMMOUSE_CMD_COMMAND 41u
+#define VMMOUSE_SUB_ENABLE 0x45414552u
+#define VMMOUSE_SUB_DISABLE 0x000000F5u
+#define VMMOUSE_SUB_REQ_ABS 0x53424152u
+#define VMMOUSE_SUB_REQ_REL 0x4C455252u
+#define VMMOUSE_VERSION_ID 0x3442554Au
+#define VMMOUSE_ERROR 0xFFFF0000u
+#define VMMOUSE_REL_FLAG 0x00010000u
+static int vmmouse_present;
+
+static void vmmouse_init(void);
+static void serial_puts(const char *s);
+
+static u32 vmware_call(u32 cmd, u32 arg, u32 *bx_out, u32 *cx_out, u32 *dx_out)
+{
+    u32 ax = VMMOUSE_MAGIC, bx = arg, cx = cmd, dx = VMMOUSE_PORT;
+    __asm__ volatile ("inl %%dx, %%eax"
+                      : "+a"(ax), "+b"(bx), "+c"(cx), "+d"(dx) : : "memory", "cc");
+    if (bx_out) *bx_out = bx;
+    if (cx_out) *cx_out = cx;
+    if (dx_out) *dx_out = dx;
+    return ax;
+}
+
+static void vmmouse_init(void)
+{
+    u32 status, version, bx, cx, dx;
+    vmmouse_present = 0;
+    /* Enable, then expect version ID back. Any error means no device. */
+    vmware_call(VMMOUSE_CMD_COMMAND, VMMOUSE_SUB_ENABLE, NULL, NULL, NULL);
+    status = vmware_call(VMMOUSE_CMD_STATUS, 0, NULL, NULL, NULL);
+    if ((status & VMMOUSE_ERROR) == VMMOUSE_ERROR || (status & 0xFFFFu) == 0) return;
+    version = vmware_call(VMMOUSE_CMD_DATA, 1, &bx, &cx, &dx);
+    if (version != VMMOUSE_VERSION_ID) {
+        vmware_call(VMMOUSE_CMD_COMMAND, VMMOUSE_SUB_DISABLE, NULL, NULL, NULL);
+        return;
+    }
+    vmware_call(VMMOUSE_CMD_COMMAND, VMMOUSE_SUB_REQ_ABS, NULL, NULL, NULL);
+    vmmouse_present = 1;
+    serial_puts("vmmouse absolute pointer enabled\n");
+}
+
 static void io_wait(void)
 {
     outb(0x80, 0);
@@ -247,6 +395,19 @@ static void io_wait(void)
 static void k_memset(void *dst, u8 value, u32 count)
 {
     u8 *p = (u8 *)dst;
+    /* Fast path: align then bulk-store dwords. */
+    while (count && ((__UINTPTR_TYPE__)p & 3u)) {
+        *p++ = value;
+        count--;
+    }
+    if (count >= 4) {
+        u32 quad = (u32)value | ((u32)value << 8) | ((u32)value << 16) | ((u32)value << 24);
+        u32 *wp = (u32 *)p;
+        u32 words = count >> 2;
+        __asm__ volatile ("rep stosl" : "+D"(wp), "+c"(words) : "a"(quad) : "memory");
+        p = (u8 *)wp;
+        count &= 3u;
+    }
     while (count--) {
         *p++ = value;
     }
@@ -256,6 +417,20 @@ static void k_memcpy(void *dst, const void *src, u32 count)
 {
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
+    if (count >= 4 && !((__UINTPTR_TYPE__)d & 3u) && !((__UINTPTR_TYPE__)s & 3u)) {
+        u32 *dw = (u32 *)d;
+        const u32 *sw = (const u32 *)s;
+        u32 words = count >> 2;
+        __asm__ volatile ("rep movsl" : "+D"(dw), "+S"(sw), "+c"(words) : : "memory");
+        d = (u8 *)dw;
+        s = (const u8 *)sw;
+        count &= 3u;
+    }
+    if (count >= 1 && !(((__UINTPTR_TYPE__)d ^ (__UINTPTR_TYPE__)s) & 1u)) {
+        /* Fall back to fast byte-string ops; rep movsb is microcoded. */
+        __asm__ volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(count) : : "memory");
+        return;
+    }
     while (count--) {
         *d++ = *s++;
     }
@@ -395,10 +570,12 @@ struct MemoryRange { unsigned long long base, size; u32 type, attributes; } __at
 static struct IdtGate idt[256];
 extern void irq_timer_stub(void);
 extern void exception_stub(void);
+static void job_install(void);
 
 void timer_interrupt(void)
 {
     timer_ms++;
+    audio_tick(timer_ms);
     outb(0x20, 0x20);
 }
 
@@ -416,6 +593,7 @@ static void interrupts_init(void)
     }
     u32 handler = (u32)irq_timer_stub;
     idt[32] = (struct IdtGate){handler & 0xffff, 8, 0, 0x8e, handler >> 16};
+    job_install();
     struct IdtPointer ptr = {sizeof(idt) - 1, (u32)idt};
     __asm__ volatile ("lidt %0" : : "m"(ptr));
     outb(0x20, 0x11); io_wait(); outb(0xa0, 0x11); io_wait();
@@ -428,17 +606,39 @@ static void interrupts_init(void)
     serial_puts("PIT 1000 Hz; timer interrupts and idle halt enabled\n");
 }
 
+/* Every fixed arena must fit in one usable E820 range, with no conflicting
+ * reserved entries. Treat malformed or truncated maps conservatively. */
+static int memory_range_usable(const struct MemoryRange *ranges, u32 count, u32 lo, u32 hi)
+{
+    if (count > 64 || lo >= hi) return 0;
+    int covered = 0;
+    for (u32 i = 0; i < count; ++i) {
+        unsigned long long base = ranges[i].base, size = ranges[i].size;
+        if (!size || base >= hi) continue;
+        if (base + size < base) return 0;
+        if (ranges[i].type == 1) {
+            if (base <= lo && base + size >= hi) covered = 1;
+        } else if (base + size > lo) return 0;
+    }
+    return covered;
+}
+
+static int memory_usable(u32 lo, u32 hi)
+{
+    const struct BootInfo *boot = (const struct BootInfo *)BOOTINFO_ADDR;
+    return memory_range_usable((const struct MemoryRange *)0x6000, boot->memory_map_count, lo, hi);
+}
+
 static void memory_init(void)
 {
-    struct BootInfo *boot = (struct BootInfo *)BOOTINFO_ADDR;
-    struct MemoryRange *ranges = (struct MemoryRange *)0x6000;
+    const struct BootInfo *boot = (const struct BootInfo *)BOOTINFO_ADDR;
+    const struct MemoryRange *ranges = (const struct MemoryRange *)0x6000;
     unsigned long long total = 0;
-    for (u32 i = 0; i < boot->memory_map_count && i < 64; i++) {
-        if (ranges[i].type != 1) continue;
-        total += ranges[i].size;
-        if (ranges[i].base <= 0x02000000 && ranges[i].base + ranges[i].size >= 0x06000000)
-            doom_memory_ready = 1;
-    }
+    for (u32 i = 0; i < boot->memory_map_count && i < 64; i++)
+        if (ranges[i].type == 1) total += ranges[i].size;
+    gpu_staging_ready = memory_usable(0x07000000, 0x07800000);
+    if (memory_usable(0x06000000, 0x06800000)) picture_enable();
+    doom_memory_ready = memory_usable(0x02000000, 0x06000000);
     memory_bytes = total > 0xffffffffULL ? 0xffffffffu : (u32)total;
     serial_puts("E820 usable memory MiB: "); serial_put_u32(memory_bytes / 1048576); serial_puts("\n");
 }
@@ -456,7 +656,14 @@ static void damage_rect(int x, int y, int w, int h)
     if (bottom > damage_bottom) damage_bottom = bottom;
 }
 
-static void damage_all(void) { damage_rect(0, 0, screen_w, screen_h); }
+static void damage_all(void)
+{
+    /* Replace old bounds when booting or resizing to a smaller scanout.
+     * A GPU texture upload must fit the current resource exactly. */
+    damage_x = damage_y = 0;
+    damage_right = screen_w;
+    damage_bottom = screen_h;
+}
 
 static void graphics_reset_clip(void)
 {
@@ -542,28 +749,30 @@ static int ata_wait_not_busy(void)
     return guard > 0;
 }
 
-static int ata_read_sector(u32 lba, void *buffer)
+static int ata_read_sectors(u32 lba, unsigned sectors, void *buffer)
 {
     u16 *words = (u16 *)buffer;
-    if (!ata_wait_not_busy()) {
+    if (!sectors || sectors > 128 || !ata_wait_not_busy()) {
         return 0;
     }
     outb(0x1F6, (u8)(0xE0 | ((lba >> 24) & 0x0F)));
     io_wait();
-    outb(0x1F2, 1);
+    outb(0x1F2, (u8)sectors);
     outb(0x1F3, (u8)(lba & 0xFF));
     outb(0x1F4, (u8)((lba >> 8) & 0xFF));
     outb(0x1F5, (u8)((lba >> 16) & 0xFF));
     outb(0x1F7, 0x20);
-    if (!ata_wait_ready()) {
-        return 0;
+    for (unsigned i = 0; i < sectors; i++) {
+        if (!ata_wait_ready()) return 0;
+        u32 count = 256;
+        __asm__ volatile ("rep insw" : "+D"(words), "+c"(count) : "d"((u16)0x1f0) : "memory");
     }
-    u32 count = 256;
-    __asm__ volatile ("rep insw" : "+D"(words), "+c"(count) : "d"((u16)0x1f0) : "memory");
     return 1;
 }
 
-static int ata_write_sector(u32 lba, const void *buffer)
+static int ata_read_sector(u32 lba, void *buffer) { return ata_read_sectors(lba, 1, buffer); }
+
+static int ata_write_data_sector(u32 lba, const void *buffer)
 {
     const u16 *words = (const u16 *)buffer;
     if (!ata_wait_not_busy()) {
@@ -581,9 +790,22 @@ static int ata_write_sector(u32 lba, const void *buffer)
     }
     u32 count = 256;
     __asm__ volatile ("rep outsw" : "+S"(words), "+c"(count) : "d"((u16)0x1f0) : "memory");
-    outb(0x1F7, 0xE7);
-    ata_wait_not_busy();
-    return 1;
+    /* Wait out the transfer before issuing a subsequent command. */
+    for (int i = 0; i < 4; i++) (void)inb(0x3f6);
+    return ata_wait_not_busy() && !(inb(0x1f7) & 0x21);
+}
+
+static int ata_flush(void)
+{
+    if (!ata_wait_not_busy()) return 0;
+    outb(0x1f7, 0xe7);
+    for (int i = 0; i < 4; i++) (void)inb(0x3f6);
+    return ata_wait_not_busy() && !(inb(0x1f7) & 0x21);
+}
+
+static int ata_write_sector(u32 lba, const void *buffer)
+{
+    return ata_write_data_sector(lba, buffer) && ata_flush();
 }
 
 static int fs_flush_dir(void)
@@ -606,6 +828,17 @@ static int fs_load_dir(void)
         }
     }
     return 1;
+}
+
+/* Only the sector containing this entry changes. Until this write, readers
+ * and a cold boot see the previous metadata and its complete payload. */
+static int fs_commit_entry(int slot, struct FsEntry previous)
+{
+    u32 sector = (u32)slot * sizeof(struct FsEntry) / 512;
+    if (ata_write_sector(FS_DIR_LBA + sector, (const u8 *)fs_dir + sector * 512))
+        return 1;
+    fs_dir[slot] = previous;
+    return 0;
 }
 
 static int fs_valid_name(const char *name)
@@ -780,7 +1013,7 @@ static int fs_create_node(int parent, const char *name, int type)
     fs_dir[slot].type = (u8)type;
     fs_dir[slot].parent = (u16)parent;
     str_copy(fs_dir[slot].name, name, sizeof(fs_dir[slot].name));
-    fs_dir[slot].start_lba = FS_DATA_LBA + ((u32)slot * FS_SLOT_SECTORS);
+    fs_dir[slot].start_lba = FS_DATA_LBA + ((u32)slot * FS_LEGACY_SECTORS);
     fs_dir[slot].size = 0;
     return slot;
 }
@@ -794,7 +1027,7 @@ static int fs_mkdir_path(const char *path)
         return 0;
     }
     slot = fs_create_node(parent, name, FS_TYPE_DIR);
-    return slot >= 0 && fs_flush_dir();
+    return slot >= 0 && fs_commit_entry(slot, (struct FsEntry){0});
 }
 
 static int fs_write_node(int slot, const u8 *data, u32 size)
@@ -802,20 +1035,34 @@ static int fs_write_node(int slot, const u8 *data, u32 size)
     if (!fs_is_file(slot) || size > FS_FILE_MAX) {
         return 0;
     }
-    fs_dir[slot].size = size;
-    for (u32 s = 0; s < FS_SLOT_SECTORS; s++) {
-        u32 offset = s * 512u;
-        u32 remain = size > offset ? size - offset : 0;
-        u32 chunk = remain > 512u ? 512u : remain;
-        k_memset(sector_buf, 0, sizeof(sector_buf));
-        if (chunk) {
-            k_memcpy(sector_buf, data + offset, chunk);
+    struct FsEntry previous = fs_dir[slot];
+    u32 bank = FS_USER_BANK + (u32)slot * FS_SLOT_SECTORS;
+    if (bank == previous.start_lba) bank += FS_BANK_SECTORS;
+    for (u32 offset = 0; offset < size; offset += 512) {
+        const u8 *block = data + offset;
+        if (size - offset < 512) {
+            k_memset(sector_buf, 0, sizeof(sector_buf));
+            k_memcpy(sector_buf, block, size - offset);
+            block = sector_buf;
         }
-        if (!ata_write_sector(fs_dir[slot].start_lba + s, sector_buf)) {
-            return 0;
+        if (!ata_write_data_sector(bank + offset / 512, block)) return 0;
+    }
+    if (size && !ata_flush()) return 0;
+    fs_write_ops++;
+    if (fs_verify_writes && size) {
+        for (u32 offset = 0; offset < size; offset += 512) {
+            const u8 *block = data + offset;
+            if (size - offset < 512) {
+                k_memset(sector_buf, 0, sizeof(sector_buf));
+                k_memcpy(sector_buf, block, size - offset);
+                block = sector_buf;
+            }
+            if (!fs_verify_sector_written(bank + offset / 512, block)) return 0;
         }
     }
-    return fs_flush_dir();
+    fs_dir[slot].start_lba = bank;
+    fs_dir[slot].size = size;
+    return fs_commit_entry(slot, previous);
 }
 
 static int fs_write_file(const char *path, const u8 *data, u32 size)
@@ -827,7 +1074,8 @@ static int fs_write_file(const char *path, const u8 *data, u32 size)
         return 0;
     }
     slot = fs_find_child(parent, name);
-    if (slot < 0) {
+    int created = slot < 0;
+    if (created) {
         slot = fs_create_node(parent, name, FS_TYPE_FILE);
         if (slot < 0) {
             return 0;
@@ -836,7 +1084,9 @@ static int fs_write_file(const char *path, const u8 *data, u32 size)
     if (!fs_is_file(slot)) {
         return 0;
     }
-    return fs_write_node(slot, data, size);
+    if (fs_write_node(slot, data, size)) return 1;
+    if (created) fs_dir[slot] = (struct FsEntry){0};
+    return 0;
 }
 
 static int fs_read_node(int slot, u8 *out, u32 max, u32 *size_out)
@@ -849,16 +1099,10 @@ static int fs_read_node(int slot, u8 *out, u32 max, u32 *size_out)
     if (size > max) {
         return 0;
     }
-    for (u32 s = 0; s < FS_SLOT_SECTORS; s++) {
-        u32 offset = s * 512u;
-        if (!ata_read_sector(fs_dir[slot].start_lba + s, sector_buf)) {
-            return 0;
-        }
-        if (offset < size) {
-            u32 remain = size - offset;
-            u32 chunk = remain > 512u ? 512u : remain;
-            k_memcpy(out + offset, sector_buf, chunk);
-        }
+    for (u32 offset = 0; offset < size; offset += 512) {
+        u32 chunk = size - offset < 512 ? size - offset : 512;
+        if (!ata_read_sector(fs_dir[slot].start_lba + offset / 512, sector_buf)) return 0;
+        k_memcpy(out + offset, sector_buf, chunk);
     }
     if (size_out) {
         *size_out = size;
@@ -882,7 +1126,7 @@ static int fs_child_count(int dir)
     return count;
 }
 
-static int fs_nth_child(int dir, int index)
+static __attribute__((unused)) int fs_nth_child(int dir, int index)
 {
     int count = 0;
     if (!fs_is_dir(dir)) {
@@ -922,8 +1166,9 @@ static int fs_delete(const char *path)
     if (!fs_is_file(slot)) {
         return 0;
     }
-    k_memset(&fs_dir[slot], 0, sizeof(struct FsEntry));
-    return fs_flush_dir();
+    struct FsEntry previous = fs_dir[slot];
+    fs_dir[slot] = (struct FsEntry){0};
+    return fs_commit_entry(slot, previous);
 }
 
 static int fs_rmdir_path(const char *path)
@@ -932,8 +1177,9 @@ static int fs_rmdir_path(const char *path)
     if (slot <= FS_ROOT || !fs_is_dir(slot) || fs_child_count(slot) > 0) {
         return 0;
     }
-    k_memset(&fs_dir[slot], 0, sizeof(struct FsEntry));
-    return fs_flush_dir();
+    struct FsEntry previous = fs_dir[slot];
+    fs_dir[slot] = (struct FsEntry){0};
+    return fs_commit_entry(slot, previous);
 }
 
 static int fs_is_descendant(int node, int parent)
@@ -959,9 +1205,10 @@ static int fs_rename(const char *old_path, const char *new_path)
     if (fs_is_dir(slot) && fs_is_descendant(parent, slot)) {
         return 0;
     }
+    struct FsEntry previous = fs_dir[slot];
     fs_dir[slot].parent = (u16)parent;
     str_copy(fs_dir[slot].name, name, sizeof(fs_dir[slot].name));
-    return fs_flush_dir();
+    return fs_commit_entry(slot, previous);
 }
 
 static void fs_path_for_node(int node, char *out, int max)
@@ -994,12 +1241,13 @@ static int fs_seed_dir(int parent, const char *name)
         return slot;
     }
     slot = fs_create_node(parent, name, FS_TYPE_DIR);
-    fs_flush_dir();
+    if (slot < 0 || !fs_commit_entry(slot, (struct FsEntry){0})) return -1;
     return slot;
 }
 
-static void fs_format(void)
+static int fs_format(void)
 {
+    if (fs_account >= FS_VOLUME_COUNT) return 0;
     const char *readme = "VibeOS filesystem hierarchy. Try TREE, LS /, CD /home/user, EDIT /home/user/notes.txt.";
     const char *welcome = "Welcome to VibeOS. Press F1 for apps. Use Files and Editor for GUI work.";
     const char *notes = "This file lives in /home/user.\nUse EDIT /home/user/notes.txt or open it from Files.";
@@ -1010,6 +1258,27 @@ static void fs_format(void)
     int etc;
     int apps;
     int docs;
+    k_memset(fs_dir, 0, sizeof(fs_dir));
+    fs_dir[FS_ROOT].used = 1;
+    fs_dir[FS_ROOT].type = FS_TYPE_DIR;
+    fs_dir[FS_ROOT].parent = FS_ROOT;
+    str_copy(fs_dir[FS_ROOT].name, "", sizeof(fs_dir[FS_ROOT].name));
+    fs_dir[FS_ROOT].start_lba = FS_DATA_LBA;
+    if (!fs_flush_dir()) return 0;
+    bin = fs_seed_dir(FS_ROOT, "bin");
+    home = fs_seed_dir(FS_ROOT, "home");
+    etc = fs_seed_dir(FS_ROOT, "etc");
+    apps = fs_seed_dir(FS_ROOT, "apps");
+    docs = fs_seed_dir(FS_ROOT, "docs");
+    user = fs_seed_dir(home, "user");
+    if (bin < 0 || home < 0 || etc < 0 || apps < 0 || docs < 0 || user < 0) return 0;
+    if (!fs_write_file("/README.TXT", (const u8 *)readme, (u32)k_strlen(readme))) return 0;
+    if (!fs_write_file("/WELCOME.TXT", (const u8 *)welcome, (u32)k_strlen(welcome))) return 0;
+    if (!fs_write_file("/home/user/notes.txt", (const u8 *)notes, (u32)k_strlen(notes))) return 0;
+    if (!fs_write_file("/etc/settings.conf", (const u8 *)conf, (u32)k_strlen(conf))) return 0;
+    if (!fs_write_file("/apps/editor.app", (const u8 *)"Text Editor", 11)) return 0;
+    if (!fs_write_file("/apps/files.app", (const u8 *)"Files", 5)) return 0;
+    if (!fs_write_file("/apps/settings.app", (const u8 *)"Settings", 8)) return 0;
     k_memset(sector_buf, 0, sizeof(sector_buf));
     sector_buf[0] = 'V';
     sector_buf[1] = 'I';
@@ -1020,50 +1289,55 @@ static void fs_format(void)
     sector_buf[6] = '2';
     sector_buf[7] = 0;
     sector_buf[8] = 2;
-    ata_write_sector(FS_SUPER_LBA, sector_buf);
-    k_memset(fs_dir, 0, sizeof(fs_dir));
-    fs_dir[FS_ROOT].used = 1;
-    fs_dir[FS_ROOT].type = FS_TYPE_DIR;
-    fs_dir[FS_ROOT].parent = FS_ROOT;
-    str_copy(fs_dir[FS_ROOT].name, "", sizeof(fs_dir[FS_ROOT].name));
-    fs_dir[FS_ROOT].start_lba = FS_DATA_LBA;
-    fs_flush_dir();
-    bin = fs_seed_dir(FS_ROOT, "bin");
-    home = fs_seed_dir(FS_ROOT, "home");
-    etc = fs_seed_dir(FS_ROOT, "etc");
-    apps = fs_seed_dir(FS_ROOT, "apps");
-    docs = fs_seed_dir(FS_ROOT, "docs");
-    user = fs_seed_dir(home, "user");
-    (void)bin;
-    (void)etc;
-    (void)apps;
-    (void)docs;
-    (void)user;
-    fs_write_file("/README.TXT", (const u8 *)readme, (u32)k_strlen(readme));
-    fs_write_file("/WELCOME.TXT", (const u8 *)welcome, (u32)k_strlen(welcome));
-    fs_write_file("/home/user/notes.txt", (const u8 *)notes, (u32)k_strlen(notes));
-    fs_write_file("/etc/settings.conf", (const u8 *)conf, (u32)k_strlen(conf));
-    fs_write_file("/apps/editor.app", (const u8 *)"Text Editor", 11);
-    fs_write_file("/apps/files.app", (const u8 *)"Files", 5);
-    fs_write_file("/apps/settings.app", (const u8 *)"Settings", 8);
+    return ata_write_sector(FS_SUPER_LBA, sector_buf);
+}
+
+static int fs_directory_valid(void)
+{
+    if (!fs_is_dir(FS_ROOT) || fs_dir[FS_ROOT].parent != FS_ROOT) return 0;
+    for (int i = 1; i < FS_MAX_NODES; i++) {
+        struct FsEntry *e = &fs_dir[i];
+        if (!e->used) continue;
+        if ((!fs_is_dir(i) && !fs_is_file(i)) || e->name[FS_NAME_MAX] ||
+            !fs_valid_name(e->name) || !fs_is_dir(e->parent)) return 0;
+        if (fs_is_file(i)) {
+            u32 legacy = FS_DATA_LBA + (u32)i * FS_LEGACY_SECTORS;
+            u32 bank = FS_USER_BANK + (u32)i * FS_SLOT_SECTORS;
+            if (e->start_lba == legacy) {
+                if ((fs_account && e->size) || e->size > FS_LEGACY_SECTORS * 512) return 0;
+            } else if ((e->start_lba != bank && e->start_lba != bank + FS_BANK_SECTORS) ||
+                       e->size > FS_FILE_MAX) return 0;
+        }
+        int parent = e->parent;
+        for (int n = 0; parent != FS_ROOT; n++) {
+            if (n >= FS_MAX_NODES || !fs_is_dir(parent)) return 0;
+            parent = fs_dir[parent].parent;
+        }
+    }
+    return 1;
 }
 
 static int fs_mount(void)
 {
+    k_memset(fs_dir, 0, sizeof(fs_dir));
+    if (fs_account >= FS_VOLUME_COUNT) return 0;
     if (!ata_read_sector(FS_SUPER_LBA, sector_buf)) {
         return 0;
     }
     if (sector_buf[0] != 'V' || sector_buf[1] != 'I' || sector_buf[2] != 'B' ||
         sector_buf[3] != 'E' || sector_buf[4] != 'F' || sector_buf[5] != 'S' ||
         sector_buf[6] != '2') {
-        fs_format();
+        /* Only initialize a blank volume. Preserve unknown or damaged data. */
+        for (u32 i = 0; i < sizeof(sector_buf); i++) if (sector_buf[i]) return 0;
+        for (u32 sec = 0; sec < FS_DIR_SECTORS; sec++) {
+            if (!ata_read_sector(FS_DIR_LBA + sec, sector_buf)) return 0;
+            for (u32 i = 0; i < sizeof(sector_buf); i++) if (sector_buf[i]) return 0;
+        }
+        if (!fs_format()) { k_memset(fs_dir, 0, sizeof(fs_dir)); return 0; }
     }
-    if (!fs_load_dir()) {
+    if (!fs_load_dir() || !fs_directory_valid()) {
+        k_memset(fs_dir, 0, sizeof(fs_dir));
         return 0;
-    }
-    if (!fs_dir[FS_ROOT].used || fs_dir[FS_ROOT].type != FS_TYPE_DIR) {
-        fs_format();
-        fs_load_dir();
     }
     cwd_node = FS_ROOT;
     files_dir = FS_ROOT;
@@ -1077,88 +1351,175 @@ static int fs_mount(void)
     return 1;
 }
 
+#include "storage_check.inc"
+
+static void clipboard_set(const char *text, int length)
+{
+    if (length < 0) length = 0;
+    if (length > (int)FS_FILE_MAX) length = FS_FILE_MAX;
+    k_memcpy(desktop_clipboard, text, length);
+    desktop_clipboard[length] = 0;
+}
+
+static void editor_snapshot(void)
+{
+    /* Drop the redo branch, then append the new state in a bounded ring. */
+    edit_count = edit_position + 1;
+    if (edit_count == EDIT_HISTORY) {
+        edit_first = (edit_first + 1) % EDIT_HISTORY;
+        edit_count--;
+    }
+    edit_position = edit_count++;
+    struct EditSnapshot *s = &editor_history[(edit_first + edit_position) % EDIT_HISTORY];
+    str_copy(s->text, editor_buf, sizeof(s->text));
+    s->cursor = editor_cursor;
+    s->anchor = editor_anchor;
+}
+
+static int editor_differs(void)
+{
+    for (int i = 0; i <= editor_len; i++) {
+        if (editor_buf[i] != editor_saved_text[i]) return 1;
+    }
+    return 0;
+}
+
+static int editor_read_node(int node)
+{
+    char *staged = editor_disk_text;
+    u32 size = 0;
+    if (!fs_is_file(node) || !fs_read_node(node, (u8 *)staged, FS_FILE_MAX, &size)) {
+        editor_status = "Could not read file. Your document is still open.";
+        return 0;
+    }
+    for (u32 i = 0; i < size; i++) {
+        u8 c = (u8)staged[i];
+        if ((c < 32 && c != '\t' && c != '\n' && c != '\r') || c == 127) {
+            editor_status = "Unsupported binary file. Choose a text document.";
+            return 0;
+        }
+    }
+    staged[size] = 0;
+    str_copy(editor_buf, staged, sizeof(editor_buf));
+    str_copy(editor_saved_text, staged, sizeof(editor_saved_text));
+    editor_len = editor_cursor = (int)size;
+    editor_dirty = 0;
+    editor_anchor = -1;
+    editor_status = NULL;
+    editor_finding = 0;
+    editor_preferred_col = -1;
+    editor_scroll_row = 0;
+    editor_follow_cursor = 1;
+    editor_node = node;
+    fs_path_for_node(node, editor_path, sizeof(editor_path));
+    edit_first = edit_count = 0;
+    edit_position = -1;
+    editor_snapshot();
+    return 1;
+}
+
 static void editor_load_node(int node)
 {
-    u32 size = 0;
-    editor_preferred_col = -1;
-    if (!fs_is_file(node)) {
+    if (node < 0) {
         editor_node = -1;
-        editor_len = 0;
-        editor_cursor = 0;
-        editor_dirty = 0;
-        editor_path[0] = 0;
-        editor_buf[0] = 0;
+        editor_len = editor_cursor = editor_dirty = 0;
+        editor_anchor = -1;
+        editor_path[0] = editor_buf[0] = editor_saved_text[0] = 0;
+        editor_pending = EDITOR_NO_ACTION;
+        edit_position = -1;
+        edit_count = 0;
         return;
     }
-    if (fs_read_node(node, (u8 *)editor_buf, FS_FILE_MAX, &size)) {
-        editor_node = node;
-        editor_len = (int)size;
-        editor_cursor = editor_len;
-        editor_dirty = 0;
-        editor_buf[editor_len] = 0;
-        fs_path_for_node(node, editor_path, sizeof(editor_path));
+    if (editor_dirty) {
+        if (editor_node != node) {
+            editor_pending = node;
+            editor_choice = 0;
+            editor_status = NULL;
+        }
+        return;
     }
+    editor_pending = EDITOR_NO_ACTION;
+    editor_read_node(node);
 }
 
 static int editor_open_path(const char *path)
 {
     int node = fs_resolve(path);
     if (node < 0) {
-        if (!fs_touch_file(path)) {
+        if (editor_dirty) {
+            editor_status = "Save your edits before creating a new document.";
             return 0;
         }
+        if (!fs_touch_file(path)) return 0;
         node = fs_resolve(path);
     }
-    if (!fs_is_file(node)) {
-        return 0;
-    }
+    if (!fs_is_file(node)) return 0;
     editor_load_node(node);
-    return 1;
+    return editor_node == node || editor_pending == node;
 }
 
 static int editor_save(void)
 {
-    if (!fs_is_file(editor_node)) {
+    if (!fs_is_file(editor_node) || fs_resolve(editor_path) != editor_node) {
+        editor_status = "File moved or removed. Use saveas PATH in Terminal.";
         return 0;
     }
-    if (!fs_write_node(editor_node, (const u8 *)editor_buf, (u32)editor_len)) {
+    u32 disk_len = 0;
+    if (!fs_read_node(editor_node, (u8 *)editor_disk_text, FS_FILE_MAX, &disk_len)) {
+        editor_status = "Read failed. Retry or use saveas PATH in Terminal.";
         return 0;
     }
+    int saved_len = k_strlen(editor_saved_text);
+    int same = disk_len == (u32)saved_len;
+    for (int i = 0; same && i < saved_len; i++) same = editor_disk_text[i] == editor_saved_text[i];
+    if (!same) {
+        editor_status = "File changed on disk. Use saveas PATH in Terminal.";
+        return 0;
+    }
+    if (editor_dirty && !fs_write_node(editor_node, (const u8 *)editor_buf, (u32)editor_len)) {
+        editor_status = "Save failed. Retry or use saveas PATH in Terminal.";
+        return 0;
+    }
+    str_copy(editor_saved_text, editor_buf, sizeof(editor_saved_text));
     editor_dirty = 0;
+    editor_status = "Document saved.";
     return 1;
 }
 
-static void editor_insert_char(char c)
+static void editor_selection(int *start, int *end)
 {
-    editor_preferred_col = -1;
-    if (!fs_is_file(editor_node) || editor_len >= (int)FS_FILE_MAX) {
-        return;
-    }
-    for (int i = editor_len; i > editor_cursor; i--) {
-        editor_buf[i] = editor_buf[i - 1];
-    }
-    editor_buf[editor_cursor++] = c;
-    editor_len++;
-    editor_buf[editor_len] = 0;
-    editor_dirty = 1;
+    int anchor = editor_anchor < 0 ? editor_cursor : editor_anchor;
+    *start = anchor < editor_cursor ? anchor : editor_cursor;
+    *end = anchor > editor_cursor ? anchor : editor_cursor;
 }
 
-static void editor_backspace(void)
+static void editor_replace(const char *text, int length)
 {
-    editor_preferred_col = -1;
-    if (!fs_is_file(editor_node) || editor_cursor <= 0) {
+    int start, end;
+    editor_selection(&start, &end);
+    if (editor_node < 0 || (!length && start == end)) return;
+    if (editor_len - (end - start) + length > (int)FS_FILE_MAX) {
+        editor_status = "Document is full. Shorten the selection and retry.";
         return;
     }
-    for (int i = editor_cursor - 1; i < editor_len; i++) {
-        editor_buf[i] = editor_buf[i + 1];
+    int destination = start + length;
+    struct EditSnapshot *before = &editor_history[(edit_first + edit_position) % EDIT_HISTORY];
+    before->cursor = editor_cursor;
+    before->anchor = editor_anchor;
+    if (destination > end) {
+        for (int i = editor_len; i >= end; i--) editor_buf[destination + i - end] = editor_buf[i];
+    } else {
+        for (int i = end; i <= editor_len; i++) editor_buf[destination + i - end] = editor_buf[i];
     }
-    editor_cursor--;
-    editor_len--;
-    if (editor_len < 0) {
-        editor_len = 0;
-    }
-    editor_buf[editor_len] = 0;
-    editor_dirty = 1;
+    k_memcpy(editor_buf + start, text, length);
+    editor_len += destination - end;
+    editor_cursor = destination;
+    editor_anchor = -1;
+    editor_preferred_col = -1;
+    editor_follow_cursor = 1;
+    editor_status = NULL;
+    editor_dirty = editor_differs();
+    editor_snapshot();
 }
 
 static u8 glyph_row(char c, int row)
@@ -1175,10 +1536,39 @@ static u8 glyph_row(char c, int row)
         {14, 17, 17, 14, 17, 17, 14},
         {14, 17, 17, 15, 1, 2, 12}
     };
-    c = upper_char(c);
     if (c >= '0' && c <= '9') {
         return digits[c - '0'][row];
     }
+    /* Lowercase: x-height forms with ascenders/descenders for readability. */
+    switch (c) {
+    case 'a': { static const u8 g[7] = {0,14,1,15,17,15,0}; return g[row]; }
+    case 'b': { static const u8 g[7] = {16,16,30,17,17,17,30}; return g[row]; }
+    case 'c': { static const u8 g[7] = {0,0,14,16,16,17,14}; return g[row]; }
+    case 'd': { static const u8 g[7] = {1,1,15,17,17,17,15}; return g[row]; }
+    case 'e': { static const u8 g[7] = {0,0,14,17,31,16,14}; return g[row]; }
+    case 'f': { static const u8 g[7] = {6,8,8,30,8,8,8}; return g[row]; }
+    case 'g': { static const u8 g[7] = {0,15,17,17,15,1,14}; return g[row]; }
+    case 'h': { static const u8 g[7] = {16,16,30,17,17,17,17}; return g[row]; }
+    case 'i': { static const u8 g[7] = {4,0,12,4,4,4,14}; return g[row]; }
+    case 'j': { static const u8 g[7] = {2,0,6,2,2,18,12}; return g[row]; }
+    case 'k': { static const u8 g[7] = {16,16,18,20,24,20,18}; return g[row]; }
+    case 'l': { static const u8 g[7] = {12,4,4,4,4,4,14}; return g[row]; }
+    case 'm': { static const u8 g[7] = {0,0,26,21,21,21,21}; return g[row]; }
+    case 'n': { static const u8 g[7] = {0,0,30,17,17,17,17}; return g[row]; }
+    case 'o': { static const u8 g[7] = {0,0,14,17,17,17,14}; return g[row]; }
+    case 'p': { static const u8 g[7] = {0,30,17,17,30,16,16}; return g[row]; }
+    case 'q': { static const u8 g[7] = {0,15,17,17,15,1,1}; return g[row]; }
+    case 'r': { static const u8 g[7] = {0,0,22,24,16,16,16}; return g[row]; }
+    case 's': { static const u8 g[7] = {0,0,15,16,14,1,30}; return g[row]; }
+    case 't': { static const u8 g[7] = {8,8,30,8,8,9,6}; return g[row]; }
+    case 'u': { static const u8 g[7] = {0,0,17,17,17,19,13}; return g[row]; }
+    case 'v': { static const u8 g[7] = {0,0,17,17,17,10,4}; return g[row]; }
+    case 'w': { static const u8 g[7] = {0,0,17,21,21,21,10}; return g[row]; }
+    case 'x': { static const u8 g[7] = {0,0,17,10,4,10,17}; return g[row]; }
+    case 'y': { static const u8 g[7] = {0,0,17,17,15,1,14}; return g[row]; }
+    case 'z': { static const u8 g[7] = {0,0,31,2,4,8,31}; return g[row]; }
+    }
+    c = upper_char(c);
     switch (c) {
     case 'A': { static const u8 g[7] = {14,17,17,31,17,17,17}; return g[row]; }
     case 'B': { static const u8 g[7] = {30,17,17,30,17,17,30}; return g[row]; }
@@ -1228,6 +1618,17 @@ static u8 glyph_row(char c, int row)
     case '"': return row < 2 ? 10 : 0;
     case '*': return row == 1 ? 21 : (row == 2 ? 14 : (row == 3 ? 31 : (row == 4 ? 14 : 0)));
     case '|': return 4;
+    case '@': { static const u8 g[7] = {14,17,23,21,21,16,14}; return g[row]; }
+    case '#': { static const u8 g[7] = {10,10,31,10,31,10,10}; return g[row]; }
+    case '$': { static const u8 g[7] = {4,15,20,12,5,30,4}; return g[row]; }
+    case '%': { static const u8 g[7] = {25,26,2,4,8,11,19}; return g[row]; }
+    case '^': { static const u8 g[7] = {4,10,17,0,0,0,0}; return g[row]; }
+    case '&': { static const u8 g[7] = {12,18,20,8,21,18,13}; return g[row]; }
+    case '{': return (row == 0 || row == 6) ? 3 : 4;
+    case '}': return (row == 0 || row == 6) ? 24 : 4;
+    case '~': return row == 2 ? 21 : (row == 3 ? 10 : 0);
+    case '`': return row == 0 ? 12 : 0;
+    case ' ': return 0;
     default: return 0;
     }
 }
@@ -1275,8 +1676,16 @@ static void put_pixel(int x, int y, u32 color)
     backbuffer[(u32)y * screen_w + (u32)x] = color;
 }
 
+#include "gpu/desktop.inc"
+static int svga_blit(int x, int y, int w, int h);
+static void svga_flush(void);
+
 static void fb_put_pixel(int x, int y, u32 color)
 {
+    if (desktop_gpu) {
+        gpu_pointer_pixel(x, y, color);
+        return;
+    }
     volatile u8 *p;
     if (x < 0 || y < 0 || x >= (int)screen_w || y >= (int)screen_h) {
         return;
@@ -1319,6 +1728,7 @@ static void present_rect(int x, int y, int w, int h)
     if (w <= 0 || h <= 0) {
         return;
     }
+    if (svga_blit(x, y, w, h)) return;
     for (int yy = 0; yy < h; yy++) {
         volatile u8 *dst = framebuffer + (u32)(y + yy) * screen_pitch + (u32)x * (u32)bytes_per_pixel;
         u32 *src = backbuffer + (u32)(y + yy) * screen_w + (u32)x;
@@ -1426,20 +1836,65 @@ static void draw_rect(int x, int y, int w, int h, u32 color)
     }
 }
 
-static void draw_char(int x, int y, char c, u32 color, u32 bg)
+#include "font.inc"
+#include "fonts.inc"
+#include "glass.inc"
+
+#define GLASS_TEXT 0xffffffffu
+
+/* At 2x, each sample center is 1/4 texel from its nearest source center in
+   both axes. Interpolate coverage before tinting, with a slight contrast
+   increase so one-pixel strokes remain legible. Samples outside are clear. */
+static unsigned zoomed_coverage(u32 row, u32 neighbor, int col)
 {
-    if (x + FONT_W <= clip_x || x >= clip_right || y + FONT_H <= clip_y || y >= clip_bottom) return;
-    for (int row = 0; row < FONT_H; row++) {
-        int py = y + row;
-        if (py < clip_y || py >= clip_bottom) continue;
-        u8 bits = row < 10 ? glyph_row(c, row * 7 / 10) : 0;
-        for (int col = 0; col < FONT_W; col++) {
-            int px = x + col;
-            if (px < clip_x || px >= clip_right) continue;
-            u8 on = col < 7 ? (bits & (1 << (4 - col * 5 / 7))) : 0;
-            backbuffer[(u32)py * screen_w + px] = on ? color : bg;
+    int shift = 28 - (col >> 1) * 4;
+    u32 side = col & 1 ? row << 4 : row >> 4;
+    u32 corner = col & 1 ? neighbor << 4 : neighbor >> 4;
+    int weight = 9 * ((row >> shift) & 15) + 3 * ((side >> shift) & 15) +
+                 3 * ((neighbor >> shift) & 15) + ((corner >> shift) & 15);
+    int ink = (weight * 3 - 90) >> 5;
+    return ink < 0 ? 0 : ink > 15 ? 15 : ink;
+}
+
+/* Keep identical glyph widths for editing, selection and Browser zoom.
+   Antialiased ink clears the blur tag on flattened panels. On an isolated
+   layer, blend the edge into both the tint and its remaining transparency. */
+static void draw_scaled_char(int x, int y, char c, u32 color, u32 bg, int doubled)
+{
+    int w = FONT_W << doubled, h = FONT_H << doubled;
+    if (x + w <= clip_x || x >= clip_right || y + h <= clip_y || y >= clip_bottom) return;
+    unsigned code = (u8)c;
+    if (code < ' ') code = ' ';
+    if (code > '~') code = '?';
+    const u32 *glyph = system_font_glyph(code);
+    int left = x < clip_x ? clip_x - x : 0;
+    int top = y < clip_y ? clip_y - y : 0;
+    if (x + w > clip_right) w = clip_right - x;
+    if (y + h > clip_bottom) h = clip_bottom - y;
+    if (left >= w || top >= h) return;
+    for (int row = top; row < h; ++row) {
+        u32 ink = glyph[row >> doubled];
+        if (a11y_bold_text && !doubled) ink |= (ink >> 4);
+        u32 neighbor = 0;
+        if (doubled) {
+            int adj = (row >> 1) + (row & 1 ? 1 : -1);
+            if (adj >= 0 && adj < FONT_H) neighbor = glyph[adj];
+        }
+        if (!(ink | neighbor) && bg == GLASS_TEXT) continue;
+        u32 *dst = backbuffer + (u32)(y + row) * screen_w + (x + left);
+        for (int col = left; col < w; ++col, ++dst) {
+            unsigned coverage = doubled ? zoomed_coverage(ink, neighbor, col)
+                                        : (ink >> (28 - 4 * col)) & 15;
+            if (coverage == 15) *dst = color;
+            else if (coverage) *dst = glass_over(bg == GLASS_TEXT ? *dst : bg, color, coverage * 17);
+            else if (bg != GLASS_TEXT) *dst = bg;
         }
     }
+}
+
+static void draw_char(int x, int y, char c, u32 color, u32 bg)
+{
+    draw_scaled_char(x, y, c, color, bg, 0);
 }
 
 static void draw_text(int x, int y, const char *s, u32 color, u32 bg)
@@ -1448,6 +1903,268 @@ static void draw_text(int x, int y, const char *s, u32 color, u32 bg)
         draw_char(x, y, *s++, color, bg);
         x += FONT_W;
     }
+}
+
+/* =====================================================================
+ * VibeUI: consistent widget framework for all desktop apps.
+ * Every app uses the same panel/button/toggle/scrollbar/header/status
+ * primitives so the desktop feels like one coherent system.
+ * ===================================================================== */
+#define UI_RADIUS 0
+#define UI_SCROLL_W 12
+#define UI_TOOLBAR_H 26
+#define UI_STATUS_H 18
+
+/* Forward declarations for helpers defined later in the file. */
+static void wm_text_fit(int x, int y, int width, const char *text, u32 fg, u32 bg);
+static u32 accent_color(void);
+
+static u32 ui_shade(u32 color, int delta)
+{
+    int r = (int)((color >> 16) & 0xff) + delta;
+    int g = (int)((color >> 8) & 0xff) + delta;
+    int b = (int)(color & 0xff) + delta;
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return RGB(r, g, b);
+}
+
+static void ui_hline(int x, int y, int w, u32 color)
+{
+    fill_rect(x, y, w, 1, color);
+}
+
+static void ui_panel(int x, int y, int w, int h, u32 bg, u32 border)
+{
+    fill_rect(x, y, w, h, bg);
+    draw_rect(x, y, w, h, border);
+    /* Top highlight for a raised, modern feel. */
+    ui_hline(x + 1, y + 1, w - 2, ui_shade(bg, 18));
+}
+
+static void ui_card(int x, int y, int w, int h)
+{
+#ifdef SYSTEM_THEME_COUNT
+    const struct SystemTheme *th = theme_active();
+    u32 bg = th->is_dark ? th->surface_alt : RGB(255, 255, 255);
+    u32 bdr = th->border_inactive;
+    u32 hi = th->is_dark ? ui_shade(bg, 14) : RGB(255, 255, 255);
+    u32 sh = th->is_dark ? ui_shade(bg, -12) : RGB(228, 234, 238);
+#else
+    u32 bg = RGB(255, 255, 255), bdr = RGB(185, 195, 202);
+    u32 hi = RGB(255, 255, 255), sh = RGB(228, 234, 238);
+#endif
+    fill_rect(x, y, w, h, bg);
+    draw_rect(x, y, w, h, bdr);
+    ui_hline(x + 1, y + 1, w - 2, hi);
+    fill_rect(x + 1, y + h - 2, w - 2, 1, sh);
+}
+
+static void ui_header_bar(int x, int y, int w, const char *title, u32 accent)
+{
+#ifdef SYSTEM_THEME_COUNT
+    const struct SystemTheme *th = theme_active();
+    u32 bg = th->surface_alt, bdr = th->border_inactive, fg = th->text;
+#else
+    u32 bg = RGB(232, 238, 241), bdr = RGB(200, 210, 216), fg = RGB(28, 42, 52);
+#endif
+    fill_rect(x, y, w, 22, bg);
+    fill_rect(x, y + 21, w, 1, bdr);
+    fill_rect(x, y, 3, 22, accent);
+    wm_text_fit(x + 8, y + 7, w - 16, title, fg, bg);
+}
+
+static __attribute__((unused)) void ui_toolbar(int x, int y, int w)
+{
+#ifdef SYSTEM_THEME_COUNT
+    const struct SystemTheme *th = theme_active();
+    fill_rect(x, y, w, UI_TOOLBAR_H, th->surface_alt);
+    fill_rect(x, y + UI_TOOLBAR_H - 1, w, 1, th->border_inactive);
+#else
+    fill_rect(x, y, w, UI_TOOLBAR_H, RGB(240, 244, 246));
+    fill_rect(x, y + UI_TOOLBAR_H - 1, w, 1, RGB(207, 216, 222));
+#endif
+}
+
+static void ui_statusbar(int x, int y, int w, const char *left, const char *right)
+{
+#ifdef SYSTEM_THEME_COUNT
+    const struct SystemTheme *th = theme_active();
+    u32 bg = th->surface_alt, bdr = th->border_inactive, fg = th->muted;
+#else
+    u32 bg = RGB(232, 238, 241), bdr = RGB(207, 216, 222), fg = RGB(86, 98, 106);
+#endif
+    fill_rect(x, y, w, UI_STATUS_H, bg);
+    fill_rect(x, y, w, 1, bdr);
+    if (left) wm_text_fit(x + 6, y + 5, w / 2, left, fg, bg);
+    if (right) {
+        int len = k_strlen(right);
+        draw_text(x + w - len * FONT_W - 6, y + 5, right, fg, bg);
+    }
+}
+
+static __attribute__((unused)) void ui_separator(int x, int y, int w)
+{
+    ui_hline(x, y, w, RGB(200, 210, 216));
+    ui_hline(x, y + 1, w, RGB(255, 255, 255));
+}
+
+static int ui_button(int x, int y, int w, int h, const char *label, int active, int hovered)
+{
+#ifdef SYSTEM_THEME_COUNT
+    const struct SystemTheme *th = theme_active();
+    u32 acc = accent_color();
+    u32 bg = active ? acc : hovered ? glass_mix(th->surface_alt, acc, 40) : th->surface_alt;
+    u32 fg = active ? ((((acc >> 16) & 255) * 77 + ((acc >> 8) & 255) * 150 + (acc & 255) * 29) > 38400
+                       ? RGB(12, 18, 26) : RGB(255, 255, 255))
+                    : th->text;
+    u32 border = active ? ui_shade(acc, -30) : th->border_inactive;
+#else
+    u32 acc = accent_color();
+    u32 bg = active ? acc : hovered ? RGB(225, 234, 240) : RGB(243, 246, 247);
+    u32 fg = active ? RGB(255, 255, 255) : RGB(20, 42, 58);
+    u32 border = active ? ui_shade(acc, -30) : RGB(170, 182, 190);
+#endif
+    (void)hovered;
+    ui_panel(x, y, w, h, bg, border);
+    if (active) {
+        fill_rect(x + 1, y + 1, w - 2, 2, ui_shade(acc, 25));
+    }
+    int tw = k_strlen(label) * FONT_W;
+    draw_text(x + (w - tw) / 2, y + (h - FONT_H) / 2, label, fg, bg);
+    return 0;
+}
+
+static void glass_choice(int x, int y, int w, int h, const char *label, int selected)
+{
+    int pad = (w - FONT_W * k_strlen(label)) / 2;
+    if (pad < 2) pad = 2;
+    glass_button(x, y, w, h, 7, selected ? accent_color() : 0xcde1f8, selected ? 230 : 48);
+    wm_text_fit(x + pad, y + (h - FONT_H) / 2, w - 2 * pad, label, 0xffffff, GLASS_TEXT);
+}
+
+static void ui_toggle(int x, int y, int on, u32 accent)
+{
+    /* iOS-style switch: 34x16 pill. */
+    u32 track = on ? accent : RGB(180, 190, 196);
+    u32 knob = RGB(255, 255, 255);
+    fill_rect(x, y + 2, 34, 12, track);
+    draw_rect(x, y + 2, 34, 12, ui_shade(track, -25));
+    if (on) {
+        fill_rect(x + 20, y, 14, 16, knob);
+        draw_rect(x + 20, y, 14, 16, RGB(120, 135, 145));
+    } else {
+        fill_rect(x, y, 14, 16, knob);
+        draw_rect(x, y, 14, 16, RGB(120, 135, 145));
+    }
+}
+
+static __attribute__((unused)) void ui_swatch(int x, int y, u32 color, int selected)
+{
+    fill_rect(x, y, 26, 20, color);
+    draw_rect(x, y, 26, 20, selected ? RGB(20, 30, 38) : RGB(150, 162, 170));
+    if (selected) {
+        draw_rect(x + 1, y + 1, 24, 18, RGB(255, 255, 255));
+        draw_text(x + 8, y + 6, "*", RGB(255, 255, 255), color);
+    }
+}
+
+static void ui_scrollbar(int x, int y, int h, int total, int visible, int offset)
+{
+    if (h < 20) return;
+    fill_rect(x, y, UI_SCROLL_W, h, RGB(232, 238, 241));
+    draw_rect(x, y, UI_SCROLL_W, h, RGB(200, 210, 216));
+    if (total <= visible || total <= 0) {
+        fill_rect(x + 2, y + 2, UI_SCROLL_W - 4, h - 4, RGB(200, 210, 216));
+        return;
+    }
+    int track = h - 4;
+    int thumb_h = track * visible / total;
+    if (thumb_h < 14) thumb_h = 14;
+    if (thumb_h > track) thumb_h = track;
+    int max_off = total - visible;
+    int thumb_y = y + 2;
+    if (max_off > 0) {
+        thumb_y += (track - thumb_h) * offset / max_off;
+    }
+    fill_rect(x + 2, thumb_y, UI_SCROLL_W - 4, thumb_h, RGB(140, 155, 165));
+    fill_rect(x + 2, thumb_y, UI_SCROLL_W - 4, 2, RGB(175, 188, 197));
+    /* Up/down chevrons. */
+    draw_text(x + 2, y + 2, "^", RGB(120, 135, 145), RGB(232, 238, 241));
+}
+
+static void ui_progress(int x, int y, int w, int pct, u32 accent)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    fill_rect(x, y, w, 10, RGB(225, 231, 235));
+    draw_rect(x, y, w, 10, RGB(170, 182, 190));
+    fill_rect(x + 1, y + 1, (w - 2) * pct / 100, 8, accent);
+}
+
+static void ui_badge(int x, int y, const char *text, u32 bg, u32 fg)
+{
+    int w = k_strlen(text) * FONT_W + 12;
+    fill_rect(x, y, w, 16, bg);
+    draw_rect(x, y, w, 16, ui_shade(bg, -25));
+    draw_text(x + 6, y + 4, text, fg, bg);
+}
+
+static void ui_file_icon(int x, int y, int is_dir, u32 accent)
+{
+    if (is_dir) {
+        fill_rect(x, y + 3, 14, 9, RGB(232, 185, 80));
+        fill_rect(x, y + 1, 7, 4, RGB(232, 185, 80));
+        draw_rect(x, y + 1, 7, 4, RGB(160, 120, 40));
+        draw_rect(x, y + 3, 14, 9, RGB(160, 120, 40));
+        fill_rect(x + 1, y + 4, 12, 1, RGB(245, 220, 150));
+    } else {
+        fill_rect(x + 2, y, 10, 13, RGB(255, 255, 255));
+        draw_rect(x + 2, y, 10, 13, RGB(130, 145, 155));
+        fill_rect(x + 2, y, 10, 3, accent);
+        fill_rect(x + 4, y + 5, 6, 1, RGB(170, 182, 190));
+        fill_rect(x + 4, y + 7, 6, 1, RGB(170, 182, 190));
+        fill_rect(x + 4, y + 9, 4, 1, RGB(170, 182, 190));
+    }
+}
+
+static void ui_list_header(int x, int y, int w)
+{
+    fill_rect(x, y, w, 20, RGB(232, 238, 241));
+    fill_rect(x, y + 19, w, 1, RGB(180, 190, 196));
+}
+
+static u8 wall_hour = 0xff, wall_minute;
+static u8 rtc_read(u8 reg) { outb(0x70, reg); return inb(0x71); }
+static u8 rtc_bcd(u8 value) { return (value >> 4) * 10 + (value & 15); }
+
+static int wall_clock_refresh(void)
+{
+    if (rtc_read(0x0a) & 0x80) return 0;
+    u8 sec = rtc_read(0), m = rtc_read(2), h = rtc_read(4), mode = rtc_read(0x0b);
+    if (rtc_read(0x0a) & 0x80 || sec != rtc_read(0)) return 0;
+    u8 pm = h & 0x80;
+    h &= 0x7f;
+    if (!(mode & 4)) { h = rtc_bcd(h); m = rtc_bcd(m); }
+    if (!(mode & 2)) h = h % 12 + (pm ? 12 : 0);
+    if (h > 23 || m > 59 || (h == wall_hour && m == wall_minute)) return 0;
+    wall_hour = h; wall_minute = m;
+    return 1;
+}
+
+static void format_clock(char *out, int max)
+{
+    if (wall_hour == 0xff) { str_copy(out, "--:--", max); return; }
+    out[0] = 0;
+    if (wall_hour < 10) append_str(out, max, "0");
+    append_u32(out, max, wall_hour);
+    append_str(out, max, ":");
+    if (wall_minute < 10) append_str(out, max, "0");
+    append_u32(out, max, wall_minute);
 }
 
 static void term_clear(void)
@@ -1460,18 +2177,18 @@ static void term_clear(void)
     }
     term_row = 0;
     term_col = 0;
+    term_origin = term_scroll_rows = 0;
+}
+
+static char *term_line(int row)
+{
+    return term[(term_origin + row) % TERM_ROWS];
 }
 
 static void term_scroll(void)
 {
-    for (int r = 1; r < TERM_ROWS; r++) {
-        for (int c = 0; c < TERM_COLS; c++) {
-            term[r - 1][c] = term[r][c];
-        }
-    }
-    for (int c = 0; c < TERM_COLS; c++) {
-        term[TERM_ROWS - 1][c] = ' ';
-    }
+    term_origin = (term_origin + 1) % TERM_ROWS;
+    k_memset(term_line(TERM_ROWS - 1), ' ', TERM_COLS);
     term_row = TERM_ROWS - 1;
     term_col = 0;
 }
@@ -1510,7 +2227,7 @@ static void term_putc(char c)
     if (term_col >= TERM_COLS) {
         term_newline();
     }
-    term[term_row][term_col++] = c;
+    term_line(term_row)[term_col++] = c;
 }
 
 static void term_print(const char *s)
@@ -1526,6 +2243,8 @@ static void term_println(const char *s)
     term_putc('\n');
 }
 
+#include "rtc.inc"
+
 static int point_in_rect(int px, int py, int x, int y, int w, int h)
 {
     return px >= x && py >= y && px < x + w && py < y + h;
@@ -1534,16 +2253,65 @@ static int point_in_rect(int px, int py, int x, int y, int w, int h)
 static const char *menu_label(int index)
 {
     switch (index) {
-    case 0: return "TERMINAL";
-    case 1: return "FILES";
-    case 2: return "EDITOR";
-    case 3: return "SETTINGS";
-    case 4: return "SYSTEM";
-    case 5: return "ABOUT";
+    case 0: return "Terminal";
+    case 1: return "Files";
+    case 2: return "Editor";
+    case 3: return "Settings";
+    case 4: return "System";
+    case 5: return "Help";
     case 6: return "DOOM";
-    case 7: return "REBOOT";
+    case 7: return "Browser";
+    case 8: return "Power...";
+    case 9: return "Calculator";
+    case 10: return "Calendar";
+    case 11: return "Draw";
+    case 12: return "Clock & Timer";
+    case 13: return "Tasks";
+    case 14: return "Utilities";
+    case 15: return "Search";
     default: return "";
     }
+}
+
+static int menu_matches(int item)
+{
+    const char *name = menu_label(item);
+    for (int i = 0; menu_search[i]; i++) {
+        if (!name[i] || upper_char(name[i]) != upper_char(menu_search[i])) return 0;
+    }
+    return 1;
+}
+
+static int wm_menu_row_height(void);
+static int wm_menu_first_row(void);
+
+static int wm_menu_visible_rows(void)
+{
+    int pad = screen_h < 400 ? 6 : 20;
+    int avail = (int)screen_h - TASKBAR_H - 4 - wm_menu_first_row() - pad;
+    int rh = wm_menu_row_height();
+    int rows = rh > 0 ? avail / rh : 1;
+    if (rows < 1) rows = 1;
+    if (rows > MENU_ITEMS) rows = MENU_ITEMS;
+    return rows;
+}
+
+static int menu_item_in_row(int row)
+{
+    int visible = wm_menu_visible_rows();
+    if (row < 0 || row >= visible) return -1;
+    int target = menu_scroll + row;
+    for (int i = 0; i < MENU_ITEMS; i++) if (menu_matches(i) && target-- == 0) return i;
+    return -1;
+}
+
+static void toggle_app_menu(void)
+{
+    tray_open = 0;
+    app_menu_open = !app_menu_open;
+    menu_search[0] = 0;
+    menu_index = 0;
+    menu_scroll = 0;
 }
 
 static void bring_to_front(int index)
@@ -1561,9 +2329,16 @@ static void bring_to_front(int index)
     }
     windows[index].z = highest + 1;
     next_z = highest + 1;
+    current_workspace = windows[index].workspace;
+    wm_desktop_mask &= ~(1 << index);
     active_window = index;
     windows[index].minimized = 0;
     windows[index].closed = 0;
+}
+
+static int window_visible(const struct Window *w)
+{
+    return w->used && !w->closed && !w->minimized && w->workspace == current_workspace;
 }
 
 static void wm_focus_top(void)
@@ -1571,11 +2346,29 @@ static void wm_focus_top(void)
     active_window = -1;
     int best_z = -1;
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (windows[i].used && !windows[i].closed && !windows[i].minimized && windows[i].z > best_z) {
+        if (window_visible(&windows[i]) && windows[i].z > best_z) {
             active_window = i;
             best_z = windows[i].z;
         }
     }
+}
+
+static void wm_change_workspace(int move_active)
+{
+    int target = 1 - current_workspace;
+    if (desktop_gpu && !a11y_reduced_motion) {
+        gpu_turn = target ? 1 : -1;
+        gpu_turn_start = platform_ticks_ms();
+    }
+    if (move_active && active_window >= 0) windows[active_window].workspace = target;
+    current_workspace = target;
+    tray_open = 0;
+    app_menu_open = 0;
+    drag_window = -1;
+    drag_mode = 0;
+    snap_preview = 0;
+    wm_focus_top();
+    damage_all();
 }
 
 static void wm_text_fit(int x, int y, int width, const char *text, u32 fg, u32 bg)
@@ -1595,16 +2388,26 @@ static int window_for_app(int app)
     return -1;
 }
 
+static void editor_reveal_decision(struct Window *w);
+
 static void open_app(int app)
 {
+    tray_open = 0;
+    if (app == APP_ABOUT && !studio_opening) studio_reset_to_help();
     int index = window_for_app(app);
     if (index >= 0) {
+        if (windows[index].closed) windows[index].workspace = current_workspace;
+        if (app == APP_EDITOR) editor_reveal_decision(&windows[index]);
         bring_to_front(index);
     }
 }
 
+static void power_open(void);
+static void help_open(void);
+
 static void open_menu_item(int index)
 {
+    menu_search[0] = 0;
     if (index == 0) {
         open_app(APP_TERMINAL);
     } else if (index == 1) {
@@ -1619,11 +2422,15 @@ static void open_menu_item(int index)
     } else if (index == 4) {
         open_app(APP_SYSTEM);
     } else if (index == 5) {
-        open_app(APP_ABOUT);
+        help_open();
     } else if (index == 6) {
         doom_launch();
     } else if (index == 7) {
-        outb(0x64, 0xFE);
+        open_app(APP_BROWSER);
+    } else if (index == 8) {
+        power_open();
+    } else if (index >= 9 && index < MENU_ITEMS) {
+        studio_open(1 + (index - 9));
     }
     app_menu_open = 0;
 }
@@ -1634,7 +2441,7 @@ static int top_window_at(int x, int y)
     int best_z = -1;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct Window *w = &windows[i];
-        if (w->used && !w->closed && !w->minimized && point_in_rect(x, y, w->x, w->y, w->w, w->h) &&
+        if (window_visible(w) && point_in_rect(x, y, w->x, w->y, w->w, w->h) &&
             w->z > best_z) {
             best = i;
             best_z = w->z;
@@ -1649,16 +2456,29 @@ static int window_control_at(struct Window *w, int x, int y)
     if (!point_in_rect(x, y, w->x, w->y, w->w, TITLEBAR_H)) {
         return 0;
     }
-    if (point_in_rect(x, y, w->x + w->w - 26, by, 18, 16)) {
+    if (point_in_rect(x, y, w->x + w->w - 28, by, 20, 16)) {
         return 3;
     }
-    if (point_in_rect(x, y, w->x + w->w - 50, by, 18, 16)) {
+    if (point_in_rect(x, y, w->x + w->w - 52, by, 20, 16)) {
         return 2;
     }
-    if (point_in_rect(x, y, w->x + w->w - 74, by, 18, 16)) {
+    if (point_in_rect(x, y, w->x + w->w - 78, by, 20, 16)) {
         return 1;
     }
     return 0;
+}
+
+static int window_resize_edges(struct Window *w, int x, int y)
+{
+    if (w->maximized || window_control_at(w, x, y)) return 0;
+    int edges = 0;
+    if (x < w->x + 7) edges |= WM_RESIZE_LEFT;
+    if (x >= w->x + w->w - 7) edges |= WM_RESIZE_RIGHT;
+    if (y < w->y + 6) edges |= WM_RESIZE_TOP;
+    if (y >= w->y + w->h - 7) edges |= WM_RESIZE_BOTTOM;
+    if (point_in_rect(x, y, w->x + w->w - 16, w->y + w->h - 16, 16, 16))
+        edges = WM_RESIZE_RIGHT | WM_RESIZE_BOTTOM;
+    return edges;
 }
 
 static void constrain_window(struct Window *w)
@@ -1696,6 +2516,14 @@ static void wm_restore_geometry(struct Window *w)
     constrain_window(w);
 }
 
+static void editor_reveal_decision(struct Window *w)
+{
+    if (editor_pending != EDITOR_NO_ACTION && (w->w < 235 || w->h < TITLEBAR_H + 84)) {
+        wm_restore_geometry(w);
+        constrain_window(w);
+    }
+}
+
 static void toggle_maximize(int index)
 {
     struct Window *w;
@@ -1730,12 +2558,65 @@ static void minimize_window(int index)
     }
 }
 
+static void browser_window_closed(void);
+
+static void sound_media_stop(void);
+static int sound_file_open(int node);
+
+#include "x64/canvas.inc"
+static void files_closed(void);
+
 static void close_window(int index)
 {
     if (index < 0 || index >= MAX_WINDOWS || !windows[index].used) return;
+    if (windows[index].app == APP_EDITOR) editor_finding = 0;
+    if (windows[index].app == APP_DOOM && doom_has_session()) {
+        doom_windowed = 1;
+        bring_to_front(index);
+        doom_request_quit();
+        return;
+    }
+    if (windows[index].app == APP_EDITOR && editor_dirty) {
+        editor_pending = EDITOR_CLOSE;
+        editor_choice = 0;
+        editor_status = NULL;
+        editor_reveal_decision(&windows[index]);
+        bring_to_front(index);
+        return;
+    }
+    if (windows[index].app == APP_TERMINAL && canvas.active) canvas.stop = 1;
+    if (windows[index].app == APP_BROWSER) browser_window_closed();
+    if (windows[index].app == APP_FILES) files_closed();
+    if (windows[index].app == APP_SETTINGS) sound_media_stop();
     windows[index].closed = 1;
     minimize_window(index);
     /* App buffers remain intact so reopening never discards an unsaved edit. */
+}
+
+static void editor_decide(int choice)
+{
+    int action = editor_pending;
+    if (choice == 2) {
+        editor_pending = EDITOR_NO_ACTION;
+        editor_status = NULL;
+        return;
+    }
+    if (choice == 0 && !editor_save()) return;
+    if (action == EDITOR_CLOSE) {
+        if (choice == 1) {
+            str_copy(editor_buf, editor_saved_text, sizeof(editor_buf));
+            editor_cursor = editor_len = k_strlen(editor_buf);
+            editor_anchor = -1;
+            editor_dirty = 0;
+            edit_first = edit_count = 0;
+            edit_position = -1;
+            editor_snapshot();
+        }
+        close_window(window_for_app(APP_EDITOR));
+    } else if (action >= 0) {
+        editor_read_node(action);
+    }
+    editor_pending = EDITOR_NO_ACTION;
 }
 
 static void wm_snap_active(int direction)
@@ -1763,12 +2644,16 @@ static void wm_tile(void)
     int list[MAX_WINDOWS];
     int count = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (windows[i].used && !windows[i].closed && !windows[i].minimized) list[count++] = i;
+        if (window_visible(&windows[i])) list[count++] = i;
     }
     if (!count) return;
     int cols = count == 1 ? 1 : count > 4 && screen_w >= 960 ? 3 : 2;
-    int rows = (count + cols - 1) / cols;
     int work_h = (int)screen_h - TASKBAR_H - WM_TOP;
+    int max_rows = work_h / (TITLEBAR_H + WM_GAP + 1);
+    if (max_rows < 1) max_rows = 1;
+    int minimum_cols = (count + max_rows - 1) / max_rows;
+    if (cols < minimum_cols) cols = minimum_cols;
+    int rows = (count + cols - 1) / cols;
     for (int n = 0; n < count; n++) {
         struct Window *w = &windows[list[n]];
         int row = n / cols;
@@ -1792,7 +2677,7 @@ static void wm_cascade(void)
     int count = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct Window *w = &windows[i];
-        if (!w->used || w->closed || w->minimized) continue;
+        if (!window_visible(w)) continue;
         wm_save_geometry(w);
         w->maximized = 0;
         w->snapped = 3;
@@ -1801,22 +2686,25 @@ static void wm_cascade(void)
         w->w = (int)screen_w * 2 / 3;
         w->h = ((int)screen_h - TASKBAR_H - WM_TOP) * 2 / 3;
         constrain_window(w);
-        bring_to_front(i);
         count++;
     }
 }
 
 static void wm_show_desktop(void)
 {
-    if (wm_desktop_mask) {
+    int local_mask = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (windows[i].workspace == current_workspace) local_mask |= 1 << i;
+    }
+    if (wm_desktop_mask & local_mask) {
         for (int i = 0; i < MAX_WINDOWS; i++) {
-            if ((wm_desktop_mask & (1 << i)) && !windows[i].closed) windows[i].minimized = 0;
+            if ((local_mask & wm_desktop_mask & (1 << i)) && !windows[i].closed) windows[i].minimized = 0;
         }
-        wm_desktop_mask = 0;
+        wm_desktop_mask &= ~local_mask;
         wm_focus_top();
     } else {
         for (int i = 0; i < MAX_WINDOWS; i++) {
-            if (windows[i].used && !windows[i].closed && !windows[i].minimized) {
+            if (window_visible(&windows[i])) {
                 wm_desktop_mask |= 1 << i;
                 windows[i].minimized = 1;
             }
@@ -1829,14 +2717,37 @@ static void focus_window_step(int direction)
 {
     int start = active_window;
     if (start < 0) {
-        start = 0;
+        start = direction > 0 ? -1 : 0;
     }
     for (int step = 1; step <= MAX_WINDOWS; step++) {
         int i = (start + direction * step + MAX_WINDOWS * 2) % MAX_WINDOWS;
-        if (windows[i].used && !windows[i].closed && !windows[i].minimized) {
+        if (window_visible(&windows[i])) {
             bring_to_front(i);
             return;
         }
+    }
+}
+
+static void wm_alt_tab(int backwards)
+{
+    if (!switch_count) {
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            if (windows[i].closed || !windows[i].used || windows[i].workspace != current_workspace) continue;
+            int p = switch_count++;
+            while (p && windows[switch_order[p - 1]].z < windows[i].z) {
+                switch_order[p] = switch_order[p - 1];
+                p--;
+            }
+            switch_order[p] = i;
+        }
+        switch_position = backwards ? 0 : switch_count - 1;
+        for (int i = 0; i < switch_count; i++) {
+            if (switch_order[i] == active_window) switch_position = i;
+        }
+    }
+    if (switch_count) {
+        switch_position = (switch_position + switch_count + (backwards ? -1 : 1)) % switch_count;
+        bring_to_front(switch_order[switch_position]);
     }
 }
 
@@ -1867,19 +2778,33 @@ static void wm_init(void)
     int margin = sw >= 1000 ? 96 : 24;
     int right_w = sw / 3;
     int term_w = sw - right_w - margin - 36;
-    int term_h = work_h - 48;
+    int term_h = work_h - (work_h >= 620 ? work_h / 4 : 48);
     next_z = 0;
-    init_window(0, APP_TERMINAL, "TERMINAL", margin, WM_TOP + 16, term_w, term_h);
-    init_window(1, APP_FILES, "FILES", sw - right_w - 20, WM_TOP + 16, right_w, work_h / 2 - 12);
-    init_window(2, APP_EDITOR, "EDITOR", sw / 6, WM_TOP + 40, sw * 2 / 3, work_h - 72);
-    init_window(3, APP_SETTINGS, "SETTINGS", sw / 2 - 200, WM_TOP + 48, 400, 328);
-    init_window(4, APP_SYSTEM, "SYSTEM", sw - right_w - 20, WM_TOP + work_h / 2 + 16, right_w, work_h / 2 - 48);
-    init_window(5, APP_ABOUT, "ABOUT VIBEOS", sw / 2 - 260, WM_TOP + work_h / 2 - 150, 520, 300);
+    current_workspace = wm_desktop_mask = 0;
+    init_window(0, APP_TERMINAL, "Terminal", margin, WM_TOP + 16, term_w, term_h);
+    init_window(1, APP_FILES, "Files", sw - right_w - 20, WM_TOP + 16, right_w, work_h / 2 - 12);
+    init_window(2, APP_EDITOR, "Editor", sw / 6, WM_TOP + 40, sw * 2 / 3, work_h - 72);
+    init_window(3, APP_SETTINGS, "Settings", sw / 2 - 200, WM_TOP + 48, 400, 328);
+    init_window(4, APP_SYSTEM, "System", sw - right_w - 20, WM_TOP + work_h / 2 + 16, right_w, work_h / 2 - 48);
+    int help_w = sw >= 976 ? 960 : sw - 16;
+    int help_h = work_h >= 696 ? 680 : work_h - 16;
+    init_window(5, APP_ABOUT, "Help", (sw - help_w) / 2, WM_TOP + (work_h - help_h) / 2, help_w, help_h);
+    init_window(6, APP_BROWSER, "Browser", sw / 7, WM_TOP + 26, sw * 2 / 3, work_h - 70);
+    init_window(7, APP_DOOM, "DOOM", sw / 7, WM_TOP + 18, 650, 450);
+    windows[7].closed = windows[7].minimized = 1;
+    windows[7].min_w = 220;
+    windows[7].min_h = 130;
+    windows[6].closed = windows[6].minimized = 1;
+    windows[6].min_w = 320;
+    windows[6].min_h = 170;
     windows[2].minimized = 1;
     windows[3].minimized = 1;
     windows[4].minimized = 0;
     windows[5].minimized = 1;
+    windows[2].closed = windows[3].closed = windows[5].closed = 1;
     windows[2].min_w = 360;
+    windows[1].min_w = 312;
+    windows[1].min_h = 152;
     windows[2].min_h = 240;
     windows[3].min_w = 290;
     windows[3].min_h = 300;
@@ -1893,200 +2818,201 @@ static void wm_init(void)
     bring_to_front(0);
 }
 
-static void draw_desktop_icon(int x, int y, const char *label, u32 body, u32 text_bg)
-{
-    fill_rect(x + 12, y + 3, 34, 30, RGB(6, 18, 30));
-    fill_rect(x + 10, y, 34, 30, body);
-    fill_rect(x + 10, y, 34, 2, RGB(180, 217, 236));
-    fill_rect(x + 17, y + 8, 7, 3, RGB(232, 245, 250));
-    fill_rect(x + 17, y + 16, 20, 3, RGB(232, 245, 250));
-    draw_text(x, y + 38, label, RGB(240, 246, 248), text_bg);
-}
+#include "accounts.inc"
+#include "session.inc"
+#include "workstation.inc"
+
+#include "themes.inc"
+#include "wallpaper.inc"
 
 static u32 accent_color(void)
 {
-    switch (setting_accent % 4) {
-    case 1: return RGB(42, 142, 94);
-    case 2: return RGB(156, 94, 42);
-    case 3: return RGB(118, 84, 172);
-    default: return RGB(27, 103, 178);
+    if (!a11y_high_contrast && theme_current() == 0 && (setting_accent % 4) != 0) {
+        switch (setting_accent % 4) {
+        case 1: return RGB(42, 142, 94);
+        case 2: return RGB(156, 94, 42);
+        case 3: return RGB(118, 84, 172);
+        default: break;
+        }
     }
+    return theme_active()->accent;
 }
+
+#include "tray.inc"
+#include "a11y.inc"
+#include "notify.inc"
+#include "ui/core.inc"
+#include "ui/widgets.inc"
 
 static void draw_desktop(void)
 {
-    int work_h = (int)screen_h - TASKBAR_H;
-    for (int y = 0; y < work_h; y++) {
-        u32 shade = (u32)(22 + (y * 28) / (work_h ? work_h : 1));
-        if (setting_wallpaper % 3 == 1) {
-            fill_rect(0, y, (int)screen_w, 1, RGB(18, shade + 8, 34));
-        } else if (setting_wallpaper % 3 == 2) {
-            fill_rect(0, y, (int)screen_w, 1, RGB(shade + 18, 28, 58));
-        } else {
-            fill_rect(0, y, (int)screen_w, 1, RGB(12, shade, 54));
-        }
+    const struct SystemTheme *th = theme_active();
+    draw_wallpaper();
+    glass_panel(0, 0, screen_w, 30, 0, 0, a11y_high_contrast ? RGB(0, 0, 0) : th->bar_bg, a11y_high_contrast ? 255 : 158);
+    glass_span(0, 29, screen_w, a11y_high_contrast ? 0xffffff : glass_mix(th->accent, 0xffffff, 150), a11y_high_contrast ? 200 : 62);
+    /* Five bars form the same waveform as the launcher button. */
+    u32 wave_col = glass_mix(th->accent, 0xffffff, 130);
+    for (int i = 0; i < 5; i++) {
+        static const int heights[] = {6, 12, 18, 10, 6};
+        fill_rect(14 + i * 3, 15 - heights[i] / 2, 2, heights[i], wave_col);
     }
-    fill_rect((int)screen_w * 3 / 5, work_h * 3 / 5, (int)screen_w * 2 / 5, 1, RGB(45, 79, 103));
-    fill_rect((int)screen_w * 4 / 5, work_h / 3, 1, work_h * 2 / 3, RGB(45, 79, 103));
-    fill_rect(0, 0, (int)screen_w, 30, RGB(18, 32, 45));
-    fill_rect(0, 29, (int)screen_w, 1, RGB(55, 79, 94));
-    draw_text(14, 11, "VIBEOS", RGB(245, 248, 250), RGB(18, 32, 45));
-    wm_text_fit(86, 11, (int)screen_w - 220, "F1 APPS  F2 NEXT  F5 MAX  F7/F8 SNAP  F9 TILE  F11 DESKTOP", RGB(185, 213, 220), RGB(18, 32, 45));
-    char resolution[32];
-    resolution[0] = 0;
-    append_u32(resolution, sizeof(resolution), screen_w);
-    append_str(resolution, sizeof(resolution), " X ");
-    append_u32(resolution, sizeof(resolution), screen_h);
-    draw_text((int)screen_w - k_strlen(resolution) * FONT_W - 14, 11, resolution, RGB(129, 180, 208), RGB(18, 32, 45));
-    draw_desktop_icon(28, 70, "TERMINAL", RGB(27, 126, 196), RGB(12, 30, 54));
-    draw_desktop_icon(28, 132, "FILES", RGB(65, 145, 95), RGB(12, 31, 56));
-    draw_desktop_icon(28, 194, "EDITOR", RGB(126, 91, 186), RGB(13, 33, 59));
-    draw_desktop_icon(28, 256, "SETTINGS", RGB(150, 115, 44), RGB(14, 36, 60));
-    if (work_h > 382) draw_desktop_icon(28, 318, "DOOM", RGB(174, 55, 50), RGB(14, 36, 60));
+    draw_text(36, 9, "vibeOS", th->bar_fg, GLASS_TEXT);
+    static const char *const key_hints[] = {
+        "F1 Apps", "F2 Next", "F5 Max", "F7/F8 Snap", "F9 Tile", "F11 Desktop"
+    };
+    int right_edge = tray_left() - 8;
+    int hints_limit = right_edge - (notify_active_idx >= 0 ? 230 : 120);
+    int sx = 110;
+    for (unsigned i = 0; i < sizeof(key_hints) / sizeof(key_hints[0]); i++) {
+        int width = k_strlen(key_hints[i]) * FONT_W;
+        if (sx + width > hints_limit) break;
+        draw_text(sx, 9, key_hints[i], 0xd7e5fa, GLASS_TEXT);
+        sx += width + 4 * FONT_W;
+    }
+    a11y_draw_top_indicators(right_edge);
+    int pill_right = right_edge;
+    if (a11y_high_contrast || a11y_loupe || a11y_sticky_shift || a11y_sticky_ctrl || a11y_sticky_alt)
+        pill_right -= 74;
+    if (pill_right > sx + 56) {
+        int pw = pill_right - sx - 6;
+        if (pw > 250) pw = 250;
+        notify_draw_topbar(pill_right - pw, pw);
+    } else if (notify_active_idx >= 0 && pill_right > 190) {
+        int tx = pill_right - 220;
+        if (tx < 110) tx = 110;
+        notify_draw_topbar(tx, pill_right - tx);
+    }
+    tray_draw_bar();
+    for (int i = 0; i < shortcut_count(); ++i) draw_desktop_icon(i);
 }
 
 static void draw_window_frame(struct Window *w, int active)
 {
+    int x = w->x, y = w->y, width = w->w;
+    int body = y + TITLEBAR_H, bh = w->h - TITLEBAR_H;
+    const struct SystemTheme *th = theme_active();
     u32 accent = accent_color();
-    u32 border = active ? accent : RGB(92, 106, 116);
-    u32 title = active ? RGB(33, 51, 68) : RGB(67, 79, 89);
-    u32 title_text = active ? RGB(255, 255, 255) : RGB(225, 230, 232);
-    if (setting_shadows) {
-        fill_rect(w->x + 5, w->y + 6, w->w, w->h, RGB(8, 16, 24));
-        fill_rect(w->x + 2, w->y + 3, w->w, w->h, RGB(13, 23, 33));
-    }
-    fill_rect(w->x, w->y, w->w, w->h, RGB(226, 231, 233));
-    draw_rect(w->x, w->y, w->w, w->h, border);
-    fill_rect(w->x + 1, w->y + 1, w->w - 2, TITLEBAR_H - 1, title);
-    fill_rect(w->x + 1, w->y + 1, w->w - 2, 2, active ? accent : RGB(106, 125, 136));
-    fill_rect(w->x + 9, w->y + 9, 7, 7, accent);
-    wm_text_fit(w->x + 23, w->y + 8, w->w - 108, w->title, title_text, title);
-
-    fill_rect(w->x + w->w - 74, w->y + 4, 18, 16, RGB(210, 218, 222));
-    fill_rect(w->x + w->w - 50, w->y + 4, 18, 16, RGB(210, 218, 222));
-    fill_rect(w->x + w->w - 26, w->y + 4, 18, 16, RGB(190, 72, 72));
-    draw_rect(w->x + w->w - 74, w->y + 4, 18, 16, RGB(55, 64, 70));
-    draw_rect(w->x + w->w - 50, w->y + 4, 18, 16, RGB(55, 64, 70));
-    draw_rect(w->x + w->w - 26, w->y + 4, 18, 16, RGB(55, 64, 70));
-    draw_text(w->x + w->w - 68, w->y + 8, "-", RGB(20, 24, 28), RGB(210, 218, 222));
-    if (w->maximized || w->snapped) {
-        draw_rect(w->x + w->w - 43, w->y + 8, 7, 6, RGB(20, 24, 28));
-        draw_rect(w->x + w->w - 46, w->y + 11, 7, 6, RGB(20, 24, 28));
+    glass_shadow(x, y, width, w->h);
+    u32 tint = active ? glass_mix(th->title_active, accent, 56) : th->title_inactive;
+    glass_panel(x, y, width, TITLEBAR_H, 9, 0, tint, active ? 172 : 186);
+    glass_span(x + 1, body - 1, width - 2, active ? th->border_active : th->border_inactive, active ? 124 : 46);
+    if (w->app == APP_TERMINAL) {
+        glass_panel(x, body, width, bh, 0, 7, th->term_bg, 204);
     } else {
-        draw_rect(w->x + w->w - 46, w->y + 8, 10, 8, RGB(20, 24, 28));
+        /* Keep app content opaque. A four-pixel lower radius fits around
+         * the rectangular client clip two pixels inside the frame. */
+        u32 border = active ? th->border_active : th->border_inactive;
+        fill_rect(x, body, 1, bh - 3, border);
+        fill_rect(x + width - 1, body, 1, bh - 3, border);
+        fill_rect(x + 1, body, width - 2, bh - 1, th->surface);
+        for (int j = 0; j < 3; j++) {
+            int inset = glass_inset(j, 4);
+            int py = y + w->h - 1 - j;
+            if (!j) fill_rect(x + inset, py, width - 2 * inset, 1, border);
+            else {
+                put_pixel(x + inset, py, border);
+                put_pixel(x + width - inset - 1, py, border);
+            }
+        }
     }
-    draw_text(w->x + w->w - 20, w->y + 8, "X", RGB(255, 255, 255), RGB(190, 72, 72));
-    fill_rect(w->x + 2, w->y + TITLEBAR_H, w->w - 4, w->h - TITLEBAR_H - 2, RGB(243, 246, 247));
+    u32 ink = active ? th->title_fg : glass_mix(th->title_fg, th->title_inactive, 72);
+    glass_button(x + 10, y + 8, 8, 8, 4, active ? glass_mix(accent, 0xffffff, 138) : 0xc1cfe2, 240);
+    wm_text_fit(x + 25, y + 6, width - 110, w->title, ink, GLASS_TEXT);
+
+    int by = y + 4;
+    int bx_min = x + width - 78, bx_max = x + width - 52, bx_close = x + width - 28;
+    int control = !app_menu_open && !tray_open && !session_dialog && top_window_at(ui_hover_x, ui_hover_y) == (w - windows)
+                  ? window_control_at(w, ui_hover_x, ui_hover_y) : 0;
+    glass_button(bx_min, by, 20, 16, 6, 0xe6f2ff, control == 1 ? 76 : 24);
+    glass_button(bx_max, by, 20, 16, 6, 0xe6f2ff, control == 2 ? 76 : 24);
+    glass_button(bx_close, by, 20, 16, 6, control == 3 ? 0xff555e : 0xff7d84, control == 3 ? 230 : 78);
+    fill_rect(bx_min + 6, by + 10, 8, 1, ink);
+    if (w->maximized || w->snapped) {
+        draw_rect(bx_max + 8, by + 4, 7, 6, ink);
+        draw_rect(bx_max + 5, by + 6, 7, 6, ink);
+    } else {
+        draw_rect(bx_max + 6, by + 4, 8, 8, ink);
+    }
+    for (int i = 0; i < 7; i++) {
+        put_pixel(bx_close + 7 + i, by + 5 + i, 0xffffff);
+        put_pixel(bx_close + 13 - i, by + 5 + i, 0xffffff);
+    }
 }
 
 static void draw_terminal_content(struct Window *w)
 {
+    if (canvas.visible) { canvas_draw(w); return; }
     int x = w->x + 10;
-    int y = w->y + TITLEBAR_H + 10;
+    int y = w->y + TITLEBAR_H + 6;
     int content_w = w->w - 20;
-    int content_h = w->h - TITLEBAR_H - 44;
-    int rows = (content_h - 12) / FONT_H;
-    int columns = (content_w - 36) / FONT_W;
-    int output_columns = (content_w - 12) / FONT_W;
+    int content_h = w->h - TITLEBAR_H - 12;
+    int status_h = content_h >= 120 ? UI_STATUS_H : 0;
+    int view_h = content_h - status_h - 34;
+    int view_y = y;
+    int rows = (view_h - 8) / FONT_H;
+    int columns = (content_w - 42) / FONT_W;
+    int vx = x, vw = content_w - UI_SCROLL_W;
+    int output_columns = (vw - 8) / FONT_W;
     if (columns < 1) columns = 1;
     if (output_columns < 1) output_columns = 1;
+    if (rows < 0) rows = 0;
     int input_start = input_cursor >= columns ? input_cursor - columns + 1 : 0;
     if (input_start < 0) input_start = 0;
     int lengths[TERM_ROWS];
     int total_rows = 0;
     for (int r = 0; r <= term_row; r++) {
         int length = TERM_COLS;
-        while (length > 0 && term[r][length - 1] == ' ') length--;
+        while (length > 0 && term_line(r)[length - 1] == ' ') length--;
         lengths[r] = length;
         total_rows += length ? (length + output_columns - 1) / output_columns : 1;
     }
-    int start = total_rows > rows ? total_rows - rows : 0;
-    fill_rect(x, y, content_w, content_h, RGB(5, 9, 12));
-    draw_rect(x, y, content_w, content_h, RGB(50, 65, 74));
+    int last = total_rows > rows ? total_rows - rows : 0;
+    if (term_scroll_rows > last) term_scroll_rows = last;
+    if (term_scroll_rows < 0) term_scroll_rows = 0;
+    int start = last - term_scroll_rows;
     int visual_row = 0;
     for (int r = 0; r <= term_row; r++) {
         int segments = lengths[r] ? (lengths[r] + output_columns - 1) / output_columns : 1;
+        int cols = output_columns;
         for (int segment = 0; segment < segments; segment++, visual_row++) {
             if (visual_row < start || visual_row >= start + rows) continue;
-            wm_text_fit(x + 6, y + 6 + (visual_row - start) * FONT_H, output_columns * FONT_W,
-                term[r] + segment * output_columns, RGB(132, 231, 178), RGB(5, 9, 12));
+            char tmp[128];
+            int off = segment * cols;
+            int n = 0;
+            while (n < cols && off + n < lengths[r] && n < 120) {
+                tmp[n] = term_line(r)[off + n];
+                n++;
+            }
+            tmp[n] = 0;
+            draw_text(vx + 5, view_y + 5 + (visual_row - start) * FONT_H, tmp, theme_active()->term_fg, GLASS_TEXT);
         }
     }
-    fill_rect(x, w->y + w->h - 28, content_w, 18, RGB(12, 34, 88));
-    draw_text(x + 6, w->y + w->h - 23, "/>", RGB(255, 255, 255), RGB(12, 34, 88));
-    wm_text_fit(x + 28, w->y + w->h - 23, content_w - 36, input + input_start, RGB(255, 255, 255), RGB(12, 34, 88));
+    if (last > 0 && view_h >= 16) {
+        int thumb = view_h * rows / total_rows;
+        if (thumb < 12) thumb = 12;
+        glass_button(vx + vw + 5, view_y + (view_h - thumb) * start / last, 4, thumb, 2, theme_active()->term_prompt, 118);
+    }
+    int iy = y + content_h - status_h - 26;
+    if (iy < y - 6) iy = y - 6;
+    glass_button(x, iy, content_w, 24, 7, theme_active()->accent, 42);
+    draw_text(x + 9, iy + 6, "/>", theme_active()->term_prompt, GLASS_TEXT);
+    wm_text_fit(x + 32, iy + 6, content_w - 40, input + input_start, theme_active()->term_fg, GLASS_TEXT);
     if (active_window == (int)(w - windows)) {
-        int cx = x + 28 + (input_cursor - input_start) * FONT_W;
-        if (cx < x + content_w - 8) {
-            fill_rect(cx, w->y + w->h - 23 + FONT_H - 2, FONT_W - 1, 2, RGB(255, 226, 74));
-        }
+        int cx = x + 32 + (input_cursor - input_start) * FONT_W;
+        if (cx < x + content_w - 5) fill_rect(cx, iy + 6, 2, 12, theme_active()->term_prompt);
+    }
+    if (status_h) {
+        char stat[64] = "History ";
+        append_u32(stat, sizeof(stat), (u32)shell_history_count);
+        append_str(stat, sizeof(stat), "   Tab complete   Ctrl+L clear");
+        int hints = content_w >= 480;
+        wm_text_fit(x + 4, iy + 30, content_w - (hints ? 150 : 8), stat, 0xbbcce5, GLASS_TEXT);
+        if (hints) draw_text(x + content_w - 138, iy + 30, "PgUp/PgDn scroll", 0xbbcce5, GLASS_TEXT);
     }
 }
 
-static void draw_files_content(struct Window *w)
-{
-    int x = w->x + 14;
-    int y = w->y + TITLEBAR_H + 12;
-    char path[128];
-    int count = fs_child_count(files_dir);
-    if (files_selection >= count) {
-        files_selection = count - 1;
-    }
-    if (files_selection < 0) {
-        files_selection = 0;
-    }
-    fs_path_for_node(files_dir, path, sizeof(path));
-    fill_rect(x, y, w->w - 28, w->h - TITLEBAR_H - 24, RGB(250, 252, 252));
-    fill_rect(x, y, w->w - 28, 20, RGB(232, 238, 241));
-    wm_text_fit(x + 6, y + 7, w->w - 40, path, RGB(28, 42, 52), RGB(232, 238, 241));
-    draw_text(x + 4, y + 30, "NAME", RGB(40, 48, 54), RGB(250, 252, 252));
-    draw_text(x + w->w - 126, y + 30, "TYPE", RGB(40, 48, 54), RGB(250, 252, 252));
-    draw_text(x + w->w - 72, y + 30, "SIZE", RGB(40, 48, 54), RGB(250, 252, 252));
-    fill_rect(x + 4, y + 42, w->w - 36, 1, RGB(180, 190, 196));
-    int row_y = y + 52;
-    if (files_dir != FS_ROOT && row_y < w->y + w->h - 18) {
-        draw_text(x + 4, row_y, "..", RGB(18, 38, 54), RGB(250, 252, 252));
-        draw_text(x + w->w - 126, row_y, "DIR", RGB(18, 38, 54), RGB(250, 252, 252));
-        row_y += WM_FILE_ROW;
-    }
-    int visible_rows = (w->y + w->h - 24 - row_y) / WM_FILE_ROW;
-    if (visible_rows < 1) visible_rows = 1;
-    if (files_selection < files_scroll) files_scroll = files_selection;
-    if (files_selection >= files_scroll + visible_rows) files_scroll = files_selection - visible_rows + 1;
-    if (files_scroll > count - visible_rows) files_scroll = count - visible_rows;
-    if (files_scroll < 0) files_scroll = 0;
-    for (int n = files_scroll; n < count && row_y + FONT_H < w->y + w->h - 18; n++) {
-        int node = fs_nth_child(files_dir, n);
-        char size[16];
-        char name[40];
-        u32 bg = n == files_selection ? RGB(31, 123, 190) : RGB(250, 252, 252);
-        u32 fg = n == files_selection ? RGB(255, 255, 255) : RGB(18, 38, 54);
-        if (node < 0) {
-            continue;
-        }
-        fill_rect(x + 2, row_y - 2, w->w - 34, WM_FILE_ROW - 2, bg);
-        name[0] = 0;
-        append_str(name, sizeof(name), fs_dir[node].name);
-        if (fs_is_dir(node)) {
-            append_str(name, sizeof(name), "/");
-        }
-        size[0] = 0;
-        if (fs_is_file(node)) {
-            append_u32(size, sizeof(size), fs_dir[node].size);
-            append_str(size, sizeof(size), "B");
-        } else {
-            append_str(size, sizeof(size), "-");
-        }
-        wm_text_fit(x + 4, row_y, w->w - 136, name, fg, bg);
-        draw_text(x + w->w - 126, row_y, fs_is_dir(node) ? "DIR" : "FILE", fg, bg);
-        draw_text(x + w->w - 72, row_y, size, fg, bg);
-        row_y += WM_FILE_ROW;
-    }
-    if (count == 0) {
-        draw_text(x + 4, row_y, "EMPTY", RGB(80, 90, 96), RGB(250, 252, 252));
-    }
-    wm_text_fit(x + 4, w->y + w->h - 16, w->w - 36, "UP/DOWN SELECT  ENTER OPEN  BACKSPACE UP", RGB(86, 98, 106), RGB(250, 252, 252));
-}
+#include "jobs.inc"
+#include "files.inc"
 
 static const char *accent_name(void)
 {
@@ -2107,82 +3033,194 @@ static const char *wallpaper_name(void)
     }
 }
 
+#include "editor_extra.inc"
+
+static int editor_columns(const struct Window *w)
+{
+    int columns = (w->w - 56 - editor_gutter_w()) / FONT_W;
+    return columns > 0 ? columns : 1;
+}
+
+static int editor_rows(const struct Window *w)
+{
+    int rows = (w->h - TITLEBAR_H - 86) / FONT_H;
+    return rows > 0 ? rows : 1;
+}
+
+/* The renderer, caret, and pointer use the same soft-wrap boundary. */
+static void editor_cell(int index, int columns, int *row, int *col)
+{
+    int r = 0, c = 0;
+    for (int i = 0; i <= index; i++) {
+        if (c >= columns && editor_buf[i] != '\n') { r++; c = 0; }
+        if (i == index) break;
+        if (editor_buf[i] == '\n') { r++; c = 0; } else c++;
+    }
+    *row = r;
+    *col = c;
+}
+
+static int editor_position(struct Window *w, int x, int y)
+{
+    int row_target = (y - w->y - TITLEBAR_H - 52) / FONT_H + editor_scroll_row;
+    int col_target = (x - w->x - 28 - editor_gutter_w() + FONT_W / 2) / FONT_W;
+    int columns = editor_columns(w);
+    int r = 0, c = 0;
+    for (int i = 0; i < editor_len; i++) {
+        if (c >= columns && editor_buf[i] != '\n') { r++; c = 0; }
+        if (r > row_target || (r == row_target && (c >= col_target || editor_buf[i] == '\n'))) return i;
+        if (editor_buf[i] == '\n') { r++; c = 0; } else c++;
+    }
+    return editor_len;
+}
+
+static int editor_text_area(struct Window *w, int x, int y)
+{
+    return point_in_rect(x, y, w->x + 22, w->y + TITLEBAR_H + 46, w->w - 44, w->h - TITLEBAR_H - 74);
+}
+
+static void editor_dialog_geometry(struct Window *w, int *x, int *y, int *width)
+{
+    *width = w->w < 332 ? w->w - 12 : 320;
+    *x = w->x + (w->w - *width) / 2;
+    *y = w->y + TITLEBAR_H + (w->h - TITLEBAR_H - 80) / 2;
+    if (*y < w->y + TITLEBAR_H) *y = w->y + TITLEBAR_H;
+}
+
+static void draw_editor_dialog(struct Window *w)
+{
+    int x, y, width;
+    editor_dialog_geometry(w, &x, &y, &width);
+    glass_dialog(x, y, width, 80);
+    wm_text_fit(x + 10, y + 8, width - 20, "Save changes?", 0xffffff, GLASS_TEXT);
+    wm_text_fit(x + 10, y + 27, width - 20, editor_status ? editor_status : editor_path, 0xd3e6ff, GLASS_TEXT);
+    const char *labels[] = {"Save", "Discard", "Cancel"};
+    int bw = (width - 16) / 3;
+    for (int i = 0; i < 3; i++)
+        glass_choice(x + 6 + i * bw, y + 48, bw - 3, 24, labels[i], i == editor_choice);
+}
+
 static void draw_editor_content(struct Window *w)
 {
-    int x = w->x + 14;
-    int y = w->y + TITLEBAR_H + 12;
-    int text_x = x + 8;
-    int text_y = y + 34;
-    int text_w = w->w - 44;
-    int text_h = w->h - TITLEBAR_H - 64;
-    int max_cols = (text_w - 12) / FONT_W;
-    int max_rows = (text_h - 12) / FONT_H;
-    int row = 0;
-    int col = 0;
-    int cursor_row = -1;
-    int cursor_col = -1;
-    fill_rect(x, y, w->w - 28, w->h - TITLEBAR_H - 24, RGB(248, 250, 251));
-    fill_rect(x, y, w->w - 28, 22, RGB(232, 238, 241));
-    if (editor_node >= 0) {
-        wm_text_fit(x + 6, y + 7, w->w - 148, editor_path, RGB(28, 42, 52), RGB(232, 238, 241));
-    } else {
-        draw_text(x + 6, y + 7, "NO FILE OPEN", RGB(28, 42, 52), RGB(232, 238, 241));
+    const struct SystemTheme *th = theme_active();
+    u32 sbg = th->surface, sbar = th->surface_alt;
+    u32 ebg = th->editor_bg, bdr = th->border_inactive;
+    u32 tfg = th->text, mfg = th->muted;
+    int x = w->x + 14, y = w->y + TITLEBAR_H + 12;
+    int text_x = x + 8, text_y = y + 34;
+    int text_w = w->w - 44, text_h = w->h - TITLEBAR_H - 74;
+    fill_rect(x, y, w->w - 28, w->h - TITLEBAR_H - 24, sbg);
+    fill_rect(x, y, w->w - 28, 22, sbar);
+    if (editor_finding) {
+        char label[80] = "Find: ";
+        append_str(label, sizeof(label), editor_find);
+        if (!find_selected) append_str(label, sizeof(label), "_");
+        u32 fbg = find_selected ? glass_mix(ebg, accent_color(), 80) : ebg;
+        wm_text_fit(x + 6, y + 7, w->w - 148, label, tfg, fbg);
+    } else wm_text_fit(x + 6, y + 7, w->w - 148, editor_node >= 0 ? editor_path : "No file open", tfg, sbar);
+    if (editor_node >= 0)
+        draw_text(x + w->w - 118, y + 7, editor_dirty ? "MODIFIED" : "SAVED",
+                  editor_dirty ? (th->is_dark ? RGB(255, 178, 92) : RGB(156, 84, 30))
+                               : (th->is_dark ? RGB(92, 224, 148) : RGB(42, 110, 70)), sbar);
+    fill_rect(text_x, text_y, text_w, text_h, ebg);
+    draw_rect(text_x, text_y, text_w, text_h, bdr);
+    int rows = editor_rows(w), columns = editor_columns(w);
+    int caret_row, caret_col, last_row, last_col;
+    editor_cell(editor_cursor, columns, &caret_row, &caret_col);
+    editor_cell(editor_len, columns, &last_row, &last_col);
+    if (editor_follow_cursor) {
+        if (caret_row < editor_scroll_row) editor_scroll_row = caret_row;
+        if (caret_row >= editor_scroll_row + rows) editor_scroll_row = caret_row - rows + 1;
     }
-    draw_text(x + w->w - 118, y + 7, editor_dirty ? "MODIFIED" : "SAVED", editor_dirty ? RGB(156, 84, 30) : RGB(42, 110, 70), RGB(232, 238, 241));
-    fill_rect(text_x, text_y, text_w, text_h, RGB(255, 255, 255));
-    draw_rect(text_x, text_y, text_w, text_h, RGB(185, 195, 202));
-    if (editor_node < 0) {
-        wm_text_fit(text_x + 8, text_y + 10, text_w - 16, "OPEN A TEXT FILE FROM FILES OR RUN EDIT PATH.", RGB(80, 90, 96), RGB(255, 255, 255));
-        return;
-    }
-    if (max_cols < 1 || max_rows < 1) return;
-    /* Locate the caret first so long documents follow editing below the fold. */
-    for (int i = 0; i <= editor_cursor && i <= editor_len; i++) {
-        char c = editor_buf[i];
-        if (col >= max_cols && c != '\n') { row++; col = 0; }
-        if (i == editor_cursor) {
-            cursor_row = row;
-            cursor_col = col;
-        }
-        if (c == '\n') { row++; col = 0; } else { col++; }
-    }
-    int scroll_row = cursor_row >= max_rows ? cursor_row - max_rows + 1 : 0;
-    row = 0;
-    col = 0;
+    if (editor_scroll_row > last_row - rows + 1) editor_scroll_row = last_row - rows + 1;
+    if (editor_scroll_row < 0) editor_scroll_row = 0;
+
+    int gw = editor_gutter_w();
+    editor_draw_gutter(w, text_x, text_y, text_h, rows, columns);
+    int start, end, row = 0, col = 0;
+    editor_selection(&start, &end);
     for (int i = 0; i < editor_len; i++) {
         char c = editor_buf[i];
-        if (col >= max_cols && c != '\n') { row++; col = 0; }
-        if (row >= scroll_row + max_rows) break;
-        if (c == '\n') { row++; col = 0; continue; }
-        if (row >= scroll_row && c >= 32 && c <= 126) {
-            draw_char(text_x + 6 + col * FONT_W, text_y + 6 + (row - scroll_row) * FONT_H, c, RGB(22, 32, 38), RGB(255, 255, 255));
+        if (col >= columns && c != '\n') { row++; col = 0; }
+        if (row >= editor_scroll_row + rows) break;
+        if (row >= editor_scroll_row && c != '\r') {
+            int selected = i >= start && i < end;
+            char glyph = c == '\n' || c == '\t' ? ' ' : c;
+            draw_char(text_x + gw + 6 + col * FONT_W, text_y + 6 + (row - editor_scroll_row) * FONT_H, glyph,
+                      editor_char_color(i, selected), selected ? accent_color() : ebg);
         }
-        col++;
+        if (c == '\n') { row++; col = 0; } else col++;
     }
-    if ((w - windows) == active_window && cursor_row >= scroll_row && cursor_row < scroll_row + max_rows) {
-        fill_rect(text_x + 6 + cursor_col * FONT_W, text_y + 6 + (cursor_row - scroll_row) * FONT_H + FONT_H - 2, FONT_W - 1, 2, RGB(31, 123, 190));
+    if (editor_node < 0) wm_text_fit(text_x + gw + 6, text_y + 6, text_w - gw - 12, "Open a document in Files.", mfg, ebg);
+    else if ((w - windows) == active_window && caret_row >= editor_scroll_row && caret_row < editor_scroll_row + rows) {
+        fill_rect(text_x + gw + 6 + caret_col * FONT_W, text_y + 5 + (caret_row - editor_scroll_row) * FONT_H, 2, FONT_H, accent_color());
     }
-    wm_text_fit(x + 6, w->y + w->h - 20, w->w - 40, "F4 SAVE  TYPE TO EDIT  BACKSPACE DELETE", RGB(86, 98, 106), RGB(248, 250, 251));
+    if (editor_node >= 0 && w->w >= 480) {
+        char stats[64];
+        editor_format_stats(stats, sizeof(stats));
+        int sw_px = k_strlen(stats) * FONT_W;
+        wm_text_fit(x + 6, w->y + w->h - 20, w->w - 52 - sw_px, editor_status ? editor_status :
+                    editor_finding ? "Enter next  Shift+Enter prev  Esc edit" : "Ctrl+S save  Ctrl+F/H find/repl  Ctrl+L goto  Alt+L lines",
+                    mfg, sbg);
+        draw_text(w->x + w->w - 20 - sw_px, w->y + w->h - 20, stats, tfg, sbg);
+    } else {
+        wm_text_fit(x + 6, w->y + w->h - 20, w->w - 40, editor_status ? editor_status :
+                    editor_finding ? "Enter next   Shift+Enter previous   Esc edit" : "Ctrl+S save   Ctrl+F find   Ctrl+C/V clipboard   Ctrl+Z undo",
+                    mfg, sbg);
+    }
+    editor_extra_draw_overlay(w);
+    if (editor_pending != EDITOR_NO_ACTION) draw_editor_dialog(w);
 }
+
+static void display_label(char *out, int max);
+static void display_choose(void);
+static int desktop_prefs_save(void);
+static int sound_prefs_error;
+#include "player.inc"
+#include "pacing.inc"
+#include "mixer.inc"
+#include "vpkg.inc"
+#include "snapshot.inc"
+#include "installer.inc"
+#include "x64/process.inc"
+#include "help.inc"
+#include "studio.inc"
+#include "codex.inc"
+#include "activity.inc"
+#include "diag.inc"
+#include "telemetry.inc"
+#include "settings_extra.inc"
 
 static int wm_settings_first(struct Window *w)
 {
-    int rows = (w->h - TITLEBAR_H - 76) / 28;
+    int rows = (w->h - TITLEBAR_H - 92) / 28;
     if (rows < 1) rows = 1;
     return settings_selection >= rows ? settings_selection - rows + 1 : 0;
 }
 
 static void draw_settings_content(struct Window *w)
 {
+    if (settings_extra_draw(w)) return;
+    u32 page_bg = settings_page_bg();
+    u32 text_fg = settings_text_fg();
+    u32 muted_fg = settings_muted_fg();
+    u32 acc = settings_accent_col();
+    u32 on_acc = settings_on_accent(acc);
     int x = w->x + 18;
-    int y = w->y + TITLEBAR_H + 18;
+    int y = settings_content_top(w);
     const char *labels[WM_SETTINGS_COUNT] = {
         "ACCENT",
         "WALLPAPER",
         "SHADOWS",
         "EDGE SNAP",
         "TILE WINDOWS",
-        "CASCADE WINDOWS"
+        "CASCADE WINDOWS",
+        "MASTER VOLUME",
+        "MUTE OUTPUT",
+        "TEST SOUND",
+        "DISPLAY SIZE",
+        "MUSIC PLAYER",
+        "DESKTOP TARGET"
     };
     char values[WM_SETTINGS_COUNT][32];
     str_copy(values[0], accent_name(), sizeof(values[0]));
@@ -2191,91 +3229,53 @@ static void draw_settings_content(struct Window *w)
     str_copy(values[3], setting_edge_snap ? "ON" : "OFF", sizeof(values[3]));
     str_copy(values[4], "F9", sizeof(values[4]));
     str_copy(values[5], "F10", sizeof(values[5]));
-    draw_text(x, y, "SETTINGS", RGB(20, 42, 58), RGB(243, 246, 247));
-    wm_text_fit(x, y + 18, w->w - 36, "UP/DOWN SELECT  ENTER CHANGE", RGB(90, 102, 110), RGB(243, 246, 247));
+    values[6][0] = 0;
+    append_str(values[6], sizeof(values[6]), "- ");
+    append_u32(values[6], sizeof(values[6]), audio_volume());
+    append_str(values[6], sizeof(values[6]), "% +");
+    str_copy(values[7], audio_muted() ? "ON" : "OFF", sizeof(values[7]));
+    str_copy(values[8], !audio_available() ? "NO OUTPUT" :
+        audio_muted() || !audio_volume() ? "SILENT" : "PLAY", sizeof(values[8]));
+    display_label(values[9], sizeof(values[9]));
+    str_copy(values[10], media_playing ? "STOP" : media_message && media_name[0] ? "RETRY" :
+             media_size ? "REPLAY" : "PLAY DEMO", sizeof(values[10]));
+    str_copy(values[11], desktop_hz == 120 ? "120 Hz" : "60 Hz", sizeof(values[11]));
+    draw_text(x, y, "SETTINGS", text_fg, page_bg);
+    wm_text_fit(x, y + 18, w->w - 36,
+        settings_selection == 11 ? (refresh_save_error ? "SAVE FAILED. SESSION ONLY." :
+            "ENTER TO SWITCH BETWEEN 60 AND 120 HZ") :
+        sound_prefs_error ? "AUDIO CHANGED FOR THIS SESSION. SAVE FAILED." :
+        settings_selection == 10 ? (media_message ? media_message :
+            media_name[0] ? media_name : "Blue Hour / MIDI demo") :
+        settings_selection == 6 ? "LEFT/RIGHT CHANGE VOLUME" : "UP/DOWN OR WHEEL SELECT  ENTER CHANGE", muted_fg, page_bg);
     int first = wm_settings_first(w);
     for (int i = first; i < WM_SETTINGS_COUNT; i++) {
         int row_y = y + 44 + (i - first) * 28;
         if (row_y + 22 > w->y + w->h - 8) break;
-        u32 bg = i == settings_selection ? accent_color() : RGB(243, 246, 247);
-        u32 fg = i == settings_selection ? RGB(255, 255, 255) : RGB(20, 42, 58);
+        u32 bg = i == settings_selection ? acc : page_bg;
+        u32 fg = i == settings_selection ? on_acc : text_fg;
         fill_rect(x, row_y, w->w - 36, 22, bg);
         wm_text_fit(x + 8, row_y + 7, w->w - 120, labels[i], fg, bg);
-        wm_text_fit(x + w->w - 106, row_y + 7, 64, values[i], fg, bg);
+        wm_text_fit(x + w->w - 106, row_y + 7, 82, values[i], fg, bg);
     }
 }
 
-static void draw_about_content(struct Window *w)
-{
-    int x = w->x + 24;
-    int y = w->y + TITLEBAR_H + 26;
-    draw_text(x, y, "VIBEOS", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 24, "FROM-SCRATCH X86 OPERATING SYSTEM", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 48, "HIGH RESOLUTION VBE FRAMEBUFFER", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 72, "WINDOW MANAGER, MOUSE, SHELL, VIBEFS2", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 96, "DIRECTORY HIERARCHY, FILES, EDITOR, SETTINGS", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 136, "DRAG TITLEBAR TO EDGES TO SNAP; RESIZE ANY EDGE", RGB(92, 104, 112), RGB(243, 246, 247));
-    draw_text(x, y + 154, "F7/F8 SNAP  F9 TILE  F10 CASCADE  F11 DESKTOP", RGB(92, 104, 112), RGB(243, 246, 247));
-    draw_text(x, y + 172, "CLOSE HIDES APP; REOPENING PRESERVES YOUR WORK", RGB(92, 104, 112), RGB(243, 246, 247));
-}
-
-static void draw_system_content(struct Window *w)
-{
-    char line[64];
-    int x = w->x + 18;
-    int y = w->y + TITLEBAR_H + 18;
-    int used = 0;
-    for (int i = 0; i < FS_MAX_NODES; i++) {
-        if (fs_dir[i].used) {
-            used++;
-        }
-    }
-    line[0] = 0;
-    append_str(line, sizeof(line), "RESOLUTION ");
-    append_u32(line, sizeof(line), screen_w);
-    append_str(line, sizeof(line), "X");
-    append_u32(line, sizeof(line), screen_h);
-    append_str(line, sizeof(line), "X");
-    append_u32(line, sizeof(line), screen_bpp);
-    draw_text(x, y, line, RGB(20, 42, 58), RGB(243, 246, 247));
-    line[0] = 0;
-    append_str(line, sizeof(line), "FRAMEBUFFER ");
-    append_u32(line, sizeof(line), screen_pitch);
-    append_str(line, sizeof(line), " BYTE PITCH");
-    draw_text(x, y + 18, line, RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 48, "INPUT PS/2 KEYBOARD + MOUSE", RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 66, "DISK ATA PIO IDE", RGB(20, 42, 58), RGB(243, 246, 247));
-    line[0] = 0;
-    append_str(line, sizeof(line), "VIBEFS2 NODES ");
-    append_u32(line, sizeof(line), (u32)used);
-    append_str(line, sizeof(line), "/");
-    append_u32(line, sizeof(line), FS_MAX_NODES);
-    draw_text(x, y + 96, line, RGB(20, 42, 58), RGB(243, 246, 247));
-    draw_text(x, y + 126, "SHELL, FILES, EDITOR, SETTINGS", RGB(90, 102, 110), RGB(243, 246, 247));
-}
+#include "net/preferences.inc"
+static void scroll_cancel(void);
+#include "net/browser.inc"
+#include "ui/clients.inc"
 
 static void draw_window(struct Window *w)
 {
     int active = (w - windows) == active_window;
-    if (!w->used || w->closed || w->minimized) {
+    if (!window_visible(w)) {
         return;
     }
+    if (w->x - GLASS_SHADOW >= paint_right || w->y - GLASS_SHADOW >= paint_bottom ||
+        w->x + w->w + GLASS_SHADOW <= paint_x ||
+        w->y + w->h + GLASS_SHADOW + GLASS_DROP <= paint_y) return;
     draw_window_frame(w, active);
-    graphics_set_clip(w->x + 2, w->y + TITLEBAR_H, w->w - 4, w->h - TITLEBAR_H - 2);
-    if (w->app == APP_TERMINAL) {
-        draw_terminal_content(w);
-    } else if (w->app == APP_FILES) {
-        draw_files_content(w);
-    } else if (w->app == APP_EDITOR) {
-        draw_editor_content(w);
-    } else if (w->app == APP_SETTINGS) {
-        draw_settings_content(w);
-    } else if (w->app == APP_ABOUT) {
-        draw_about_content(w);
-    } else if (w->app == APP_SYSTEM) {
-        draw_system_content(w);
-    }
-    graphics_reset_clip();
+    vibe_ui_draw_window_client(w);
     if (!w->maximized) {
         u32 grip = active ? accent_color() : RGB(125, 143, 153);
         for (int i = 0; i < 3; i++) {
@@ -2285,43 +3285,66 @@ static void draw_window(struct Window *w)
     }
 }
 
+#define TASKBAR_START_X 118
+#define WORKSPACE_BUTTON_W 64
+static int task_workspace_x(void)
+{
+    return (int)screen_w - WORKSPACE_BUTTON_W - 34;
+}
+
 static int wm_taskbar_width(void)
 {
     int count = 0;
-    for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i].used && !windows[i].closed) count++;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].used && !windows[i].closed && windows[i].workspace == current_workspace) count++;
     if (!count) return 130;
-    int width = ((int)screen_w - 146) / count - 6;
+    int width = (task_workspace_x() - TASKBAR_START_X) / count - 4;
     return width > 144 ? 144 : width;
 }
 
 static void draw_taskbar(void)
 {
     int y = (int)screen_h - TASKBAR_H;
-    int x = 112;
+    int x = TASKBAR_START_X;
     int button_w = wm_taskbar_width();
-    fill_rect(0, y, (int)screen_w, TASKBAR_H, RGB(31, 39, 47));
-    fill_rect(0, y, (int)screen_w, 1, RGB(112, 128, 138));
-    fill_rect(8, y + 7, 90, 24, app_menu_open ? RGB(28, 116, 184) : RGB(52, 68, 78));
-    draw_rect(8, y + 7, 90, 24, RGB(180, 195, 202));
-    draw_text(24, y + 15, "VIBEOS", RGB(255, 255, 255), app_menu_open ? RGB(28, 116, 184) : RGB(52, 68, 78));
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (windows[i].used && !windows[i].closed) {
-            u32 bg = i == active_window && !windows[i].minimized ? RGB(42, 104, 160) : RGB(66, 78, 88);
-            fill_rect(x, y + 7, button_w, 24, bg);
-            fill_rect(x + 1, y + 29, button_w - 2, 2, i == active_window ? accent_color() : windows[i].minimized ? RGB(75, 91, 104) : RGB(139, 163, 178));
-            wm_text_fit(x + 8, y + 15, button_w - 16, windows[i].title, RGB(242, 246, 248), bg);
-            x += button_w + 6;
-        }
+    glass_panel(0, y, screen_w, TASKBAR_H, 0, 0, theme_active()->bar_bg, 174);
+    glass_span(0, y, screen_w, glass_mix(accent_color(), 0xffffff, 150), 80);
+    int start_hover = point_in_rect(ui_hover_x, ui_hover_y, 8, y + 7, 96, 24);
+    glass_button(8, y + 7, 96, 24, 8, accent_color(), app_menu_open ? 245 : start_hover ? 215 : 166);
+    for (int i = 0; i < 5; i++) {
+        static const int heights[] = {5, 9, 15, 9, 5};
+        fill_rect(19 + i * 3, y + 19 - heights[i] / 2, 2, heights[i], 0x9fefff);
     }
-    fill_rect((int)screen_w - 24, y + 7, 16, 24, RGB(52, 68, 78));
-    draw_rect((int)screen_w - 21, y + 13, 10, 12, RGB(178, 201, 214));
+    draw_text(42, y + 13, "vibeOS", 0xffffff, GLASS_TEXT);
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct Window *w = &windows[i];
+        if (!w->used || w->closed || w->workspace != current_workspace) continue;
+        int active = i == active_window && !w->minimized;
+        int hovered = point_in_rect(ui_hover_x, ui_hover_y, x, y + 7, button_w, 24);
+        u32 bg = active ? glass_mix(accent_color(), 0xc1e1ff, 66) : 0xc4daf6;
+        glass_button(x, y + 7, button_w, 24, button_w < 16 ? 2 : 7, bg,
+                     active ? 154 : hovered ? 74 : w->minimized ? 12 : 30);
+        int compact = button_w < 40;
+        int tx = compact ? x + (button_w - FONT_W) / 2 : x + 20;
+        if (!compact)
+            glass_button(x + 8, y + 16, 6, 6, 3, w->minimized ? 0xa9b8ce : 0x88f3df, 240);
+        wm_text_fit(tx, y + 13, compact ? (button_w >= FONT_W ? FONT_W : 0) : button_w - 24,
+                    w->title, w->minimized ? 0xc0cddd : 0xffffff, GLASS_TEXT);
+        if (active) fill_rect(x + button_w / 4, y + 30, button_w / 2, 2, 0x95edff);
+        x += button_w + 4;
+    }
+    int desk_x = task_workspace_x();
+    glass_button(desk_x, y + 7, WORKSPACE_BUTTON_W, 24, 7, 0xcedeef, 33);
+    draw_text(desk_x + 8, y + 13, current_workspace ? "Desk 2" : "Desk 1", 0xf1f6ff, GLASS_TEXT);
+    draw_rect((int)screen_w - 22, y + 13, 13, 10, 0xbdd7f8);
+    fill_rect((int)screen_w - 19, y + 24, 7, 1, 0xbdd7f8);
 }
 
-static int wm_menu_row_height(void) { return screen_h < 400 ? 15 : 24; }
-static int wm_menu_first_row(void) { return screen_h < 400 ? 28 : 38; }
+static int wm_menu_row_height(void) { return screen_h < 400 ? 13 : 24; }
+static int wm_menu_first_row(void) { return screen_h < 400 ? 20 : 38; }
 static int wm_menu_height(void)
 {
-    return wm_menu_first_row() + MENU_ITEMS * wm_menu_row_height() + (screen_h < 400 ? 6 : 20);
+    return wm_menu_first_row() + wm_menu_visible_rows() * wm_menu_row_height() + (screen_h < 400 ? 6 : 20);
 }
 
 static void draw_app_menu(void)
@@ -2330,22 +3353,74 @@ static void draw_app_menu(void)
     int menu_h = wm_menu_height();
     int row_h = wm_menu_row_height();
     int first_row = wm_menu_first_row();
+    int visible = wm_menu_visible_rows();
     int y = (int)screen_h - TASKBAR_H - menu_h - 4;
-    fill_rect(x + 4, y + 4, MENU_W, menu_h, RGB(5, 12, 18));
-    fill_rect(x, y, MENU_W, menu_h, RGB(238, 242, 244));
-    draw_rect(x, y, MENU_W, menu_h, RGB(40, 92, 132));
-    fill_rect(x + 1, y + 1, MENU_W - 2, first_row - 4, RGB(28, 72, 106));
-    draw_text(x + 12, y + (first_row - 4 - FONT_H) / 2, "APPLICATIONS", RGB(255, 255, 255), RGB(28, 72, 106));
+    u32 accent = accent_color();
+    glass_shadow(x, y, MENU_W, menu_h);
+    glass_panel(x, y, MENU_W, menu_h, 12, 12, 0x0b1a39, 171);
+    int compact = screen_h < 400;
+    if (!compact) glass_button(x + 12, y + 8, MENU_W - 24, 23, 6, 0xe4f4ff, 26);
+    wm_text_fit(x + 19, y + (first_row - FONT_H) / 2, MENU_W - 36,
+                menu_search[0] ? menu_search : "Applications", 0xffffff, GLASS_TEXT);
+    static const u32 colors[MENU_ITEMS] = {
+        0x8be5fc, 0x90efd7, 0xcfb1ff, 0xfcc27b, 0x92b7ff, 0x91e0f8, 0xff837c, 0x8fcafa, 0xfaa7a6,
+        0x72e8b0, 0x9fd0ff, 0xff9ec7, 0xffd27a, 0x88f09c, 0xb8b2ff, 0x7beeff
+    };
+    int matched = 0, shown = 0;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        u32 bg = i == menu_index ? RGB(31, 123, 190) : RGB(238, 242, 244);
-        u32 fg = i == menu_index ? RGB(255, 255, 255) : RGB(30, 38, 44);
-        fill_rect(x + 12, y + first_row + i * row_h, MENU_W - 24, row_h - 2, bg);
-        draw_text(x + 24, y + first_row + i * row_h + (row_h - FONT_H) / 2, menu_label(i), fg, bg);
+        if (!menu_matches(i)) continue;
+        int idx = matched++;
+        if (idx < menu_scroll || shown >= visible) continue;
+        int ry = y + first_row + shown++ * row_h;
+        int hovered = point_in_rect(ui_hover_x, ui_hover_y, x + 12, ry, MENU_W - 24, row_h - 2);
+        int selected = i == menu_index;
+        if (selected || hovered)
+            glass_button(x + 12, ry, MENU_W - 24, row_h - 1, compact ? 3 : 6,
+                         selected ? accent : 0xe1edff, selected ? 198 : 45);
+        glass_button(x + 19, ry + (row_h - 9) / 2, 8, 8, 4, colors[i], 230);
+        draw_text(x + 36, ry + (row_h - 1 - FONT_H) / 2, menu_label(i), 0xf4f8ff, GLASS_TEXT);
+        if (selected) draw_text(x + MENU_W - 28, ry + (row_h - 1 - FONT_H) / 2, ">", 0xb4eeff, GLASS_TEXT);
     }
+    if (!shown) draw_text(x + 14, y + first_row + 4, "No matching application", 0xe5f3ff, GLASS_TEXT);
+    if (!compact) draw_text(x + 16, y + menu_h - 17, "Type a name to search", 0xc3d9ef, GLASS_TEXT);
 }
 
 static void draw_cursor(void)
 {
+    int index = drag_mode == 2 ? drag_window : top_window_at(mouse_x, mouse_y);
+    int edges = 0, text = 0;
+    if (!app_menu_open && !tray_open && !session_dialog && index >= 0 && index < MAX_WINDOWS) {
+        struct Window *w = &windows[index];
+        edges = drag_mode == 2 ? drag_edges : window_resize_edges(w, mouse_x, mouse_y);
+        text = !edges && w->app == APP_EDITOR && editor_pending == EDITOR_NO_ACTION &&
+               editor_text_area(w, mouse_x, mouse_y);
+    }
+    cursor_drawn_x = mouse_x; cursor_drawn_y = mouse_y;
+    if (!edges && !text && a11y_draw_large_cursor()) return;
+    if (edges || text) {
+        int horizontal = !!(edges & (WM_RESIZE_LEFT | WM_RESIZE_RIGHT));
+        int vertical = !!(edges & (WM_RESIZE_TOP | WM_RESIZE_BOTTOM));
+        int slope = !!(edges & WM_RESIZE_LEFT) == !!(edges & WM_RESIZE_TOP) ? 1 : -1;
+        for (int pass = 0; pass < 2; pass++) {
+            u32 color = pass ? RGB(255,255,255) : RGB(10,18,22);
+            for (int y = -7; y <= 7; y++) for (int x = -7; x <= 7; x++) {
+                int u = horizontal ? x : y;
+                int v = horizontal ? y : x;
+                if (horizontal && vertical) { u = (x + slope*y)/2; v = (y - slope*x); }
+                int au = u < 0 ? -u : u, av = v < 0 ? -v : v;
+                int ink = text ? x == 0 || ((y == -7 || y == 7) && x >= -3 && x <= 3)
+                               : v == 0 || (au >= 3 && au <= 7 && av == 7 - au);
+                if (!ink) continue;
+                if (!pass) {
+                    fb_put_pixel(mouse_x + x - 1, mouse_y + y, color);
+                    fb_put_pixel(mouse_x + x + 1, mouse_y + y, color);
+                    fb_put_pixel(mouse_x + x, mouse_y + y - 1, color);
+                    fb_put_pixel(mouse_x + x, mouse_y + y + 1, color);
+                } else fb_put_pixel(mouse_x + x, mouse_y + y, color);
+            }
+        }
+        return;
+    }
     static const char *shape[16] = {
         "X...........",
         "XX..........",
@@ -2374,21 +3449,117 @@ static void draw_cursor(void)
             }
         }
     }
-    cursor_drawn_x = mouse_x; cursor_drawn_y = mouse_y;
 }
 
 static void update_cursor_only(void)
 {
-    present_rect(cursor_drawn_x - 1, cursor_drawn_y - 1, 15, 19);
-    present_rect(mouse_x - 1, mouse_y - 1, 15, 19);
+    if (desktop_gpu) {
+        if (gpu_desktop_frame(0)) return;
+        damage_all();
+        return;
+    }
+    present_rect(cursor_drawn_x - 9, cursor_drawn_y - 9, 22, 26);
     draw_cursor();
+    svga_flush();
 }
 
-static void render(void)
+static int snap_target(int x, int y)
+{
+    if (!setting_edge_snap || drag_mode != 1 || drag_window < 0) return 0;
+    if (x == drag_origin_x && y == drag_origin_y) return 0;
+    if (x < 12) return 1;
+    if (x >= (int)screen_w - 12) return 2;
+    if (y <= WM_TOP) return 3;
+    return 0;
+}
+
+static void draw_snap_preview(void)
+{
+    if (!snap_preview || drag_mode != 1 || drag_window < 0) return;
+    int half = ((int)screen_w - 3 * WM_GAP) / 2;
+    int x = snap_preview == 2 ? 2 * WM_GAP + half : WM_GAP;
+    int w = snap_preview == 1 ? half : (int)screen_w - WM_GAP - x;
+    int h = (int)screen_h - TASKBAR_H - WM_TOP - WM_GAP;
+    draw_rect(x, WM_TOP, w, h, RGB(255,255,255));
+    draw_rect(x + 1, WM_TOP + 1, w - 2, h - 2, accent_color());
+    const char *label = snap_preview == 1 ? "Snap left" : snap_preview == 2 ? "Snap right" : "Maximize";
+    ui_badge(x + 8, WM_TOP + 8, label, accent_color(), RGB(255,255,255));
+}
+
+/* Rebuild a pane's entire backdrop before a software blur. Two overlapping
+ * panes may expose one another, so grow damage until its bounds stabilize.
+ * The GPU path samples the finished texture and needs no extra repaint. */
+static void glass_damage_panel(int x, int y, int width, int height)
+{
+    if (x < damage_right && x + width > damage_x &&
+        y < damage_bottom && y + height > damage_y)
+        damage_rect(x, y, width, height);
+}
+
+static void glass_damage(void)
+{
+    if (damage_right <= damage_x || damage_bottom <= damage_y) return;
+    if (setting_shadows && drag_window >= 0 && drag_mode)
+        damage_rect(damage_x - GLASS_SHADOW, damage_y - GLASS_SHADOW,
+                    damage_right - damage_x + GLASS_SHADOW * 2,
+                    damage_bottom - damage_y + GLASS_SHADOW * 2 + GLASS_DROP);
+    if (desktop_gpu) return;
+    int left, top, right, bottom;
+    do {
+        left = damage_x; top = damage_y; right = damage_right; bottom = damage_bottom;
+        if (!left && !top && right >= (int)screen_w && bottom >= (int)screen_h) break;
+        glass_damage_panel(0, 0, screen_w, 30);
+        if (tray_open) glass_damage_panel(tray_x(), TRAY_Y, TRAY_W, TRAY_H);
+        glass_damage_panel(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+        if (app_menu_open)
+            glass_damage_panel(8, screen_h - TASKBAR_H - wm_menu_height() - 4, MENU_W, wm_menu_height());
+        if (session_dialog)
+            glass_damage_panel(((int)screen_w - dialog_width()) / 2, ((int)screen_h - 106) / 2,
+                               dialog_width(), 106);
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            struct Window *w = &windows[i];
+            if (!window_visible(w)) continue;
+            glass_damage_panel(w->x, w->y, w->w, TITLEBAR_H);
+            if (w->app == APP_TERMINAL)
+                glass_damage_panel(w->x, w->y + TITLEBAR_H, w->w, w->h - TITLEBAR_H);
+            if (w->app == APP_EDITOR && editor_pending != EDITOR_NO_ACTION) {
+                int x, y, width;
+                editor_dialog_geometry(w, &x, &y, &width);
+                glass_damage_panel(x, y, width, 80);
+            }
+            if (w->app == APP_FILES && files_action != FILES_BROWSE) {
+                int x, y, width;
+                files_dialog_rect(w, &x, &y, &width);
+                glass_damage_panel(x, y, width, 84);
+            }
+        }
+    } while (left != damage_x || top != damage_y || right != damage_right || bottom != damage_bottom);
+}
+
+static void draw_overlays(void)
+{
+    graphics_reset_clip();
+    draw_snap_preview();
+    if (app_menu_open) draw_app_menu();
+    draw_taskbar();
+    tray_draw_panel();
+    session_draw();
+    notify_draw_overlay();
+    a11y_draw_loupe();
+}
+
+#include "gpu/layers.inc"
+
+static void render(int motion_only)
 {
     u32 started = platform_ticks_ms();
     int order[MAX_WINDOWS], count = 0;
-    if (frame_invalid) damage_all();
+    if (motion_only && gpu_stack_count && !frame_invalid) {
+        gpu_place_windows(started);
+        if (gpu_desktop_frame(2)) goto complete;
+    }
+    if (frame_invalid || gpu_layered) damage_all();
+    else glass_damage();
     paint_x = damage_x; paint_y = damage_y;
     paint_right = damage_right; paint_bottom = damage_bottom;
     graphics_reset_clip();
@@ -2401,18 +3572,36 @@ static void render(void)
         }
         order[j] = i;
     }
-    for (int i = 0; i < count; i++) draw_window(&windows[order[i]]);
-    graphics_reset_clip();
-    if (app_menu_open) draw_app_menu();
-    draw_taskbar();
-    present_frame();
-    /* Restore old cursor even when its tile was unchanged. */
-    present_rect(cursor_drawn_x - 1, cursor_drawn_y - 1, 15, 19);
-    present_rect(mouse_x - 1, mouse_y - 1, 15, 19);
-    draw_cursor();
+    if (gpu_layered && gpu_upload_windows(order, count)) {
+        gpu_place_windows(started);
+        if (gpu_desktop_frame(1)) goto complete;
+    }
+    for (int i = 0; i < count; i++) {
+        struct Window *w = &windows[order[i]];
+        int x = w->x;
+        if (pacing_bench_active() && order[i] == active_window &&
+            !w->maximized && !w->snapped && drag_window < 0 && !session_dialog)
+            w->x = bench_position(w, started);
+        draw_window(w);
+        w->x = x;
+    }
+    draw_overlays();
+    if (!desktop_gpu || !gpu_desktop_frame(1)) {
+        if (frame_invalid) {
+            paint_x = paint_y = 0;
+            paint_right = screen_w;
+            paint_bottom = screen_h;
+        }
+        present_frame();
+        update_cursor_only();
+    }
+complete:
+    if (!frame_count && desktop_gpu) serial_puts("GPU: VirGL active\n");
+    frame_invalid = 0;
     cursor_dirty_x = mouse_x; cursor_dirty_y = mouse_y;
-    frame_count++;
-    frame_time_ms = platform_ticks_ms() - started;
+    u32 finished = platform_ticks_ms();
+    pacing_rendered(finished, finished - started);
+    telem_frame(finished - started);
     paint_x = paint_y = 0; paint_right = screen_w; paint_bottom = screen_h;
     damage_x = screen_w; damage_y = screen_h; damage_right = damage_bottom = 0;
     graphics_reset_clip();
@@ -2444,11 +3633,18 @@ static int mouse_write(u8 value)
     return inb(0x60) == 0xFA;
 }
 
+static void mouse_set_rate(u8 rate)
+{
+    mouse_write(0xF3);
+    mouse_write(rate);
+}
+
 static void mouse_init(void)
 {
     mouse_buttons = 0;
     mouse_prev_buttons = 0;
     mouse_packet_index = 0;
+    mouse_has_wheel = 0;
     if (!ps2_wait_input_clear()) return;
     outb(0x64, 0xA8);
     if (!ps2_wait_input_clear()) return;
@@ -2461,24 +3657,44 @@ static void mouse_init(void)
     if (!ps2_wait_input_clear()) return;
     outb(0x60, status);
     mouse_write(0xF6);
+    /* Try Intellimouse magic sequence for wheel: 200,100,80 then ID. */
+    mouse_set_rate(200);
+    mouse_set_rate(100);
+    mouse_set_rate(80);
+    if (ps2_wait_input_clear()) {
+        outb(0x64, 0xD4);
+        if (ps2_wait_input_clear()) {
+            outb(0x60, 0xF2);
+            if (ps2_wait_output_full()) {
+                u8 ack = inb(0x60);
+                if (ack == 0xFA && ps2_wait_output_full()) {
+                    u8 id = inb(0x60);
+                    if (id == 3 || id == 4) mouse_has_wheel = 1;
+                }
+            }
+        }
+    }
     mouse_write(0xF4);
-    serial_puts("PS/2 mouse enabled\n");
+    serial_puts("PS/2 mouse enabled");
+    if (mouse_has_wheel) serial_puts(" with wheel\n");
+    else serial_puts("\n");
+    vmmouse_init();
 }
 
 static int taskbar_window_at(int x, int y)
 {
     int bar_y = (int)screen_h - TASKBAR_H;
-    int bx = 112;
+    int bx = TASKBAR_START_X;
     int button_w = wm_taskbar_width();
     if (!point_in_rect(x, y, 0, bar_y, (int)screen_w, TASKBAR_H)) {
         return -1;
     }
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (windows[i].used && !windows[i].closed) {
+        if (windows[i].used && !windows[i].closed && windows[i].workspace == current_workspace) {
             if (point_in_rect(x, y, bx, bar_y + 7, button_w, 24)) {
                 return i;
             }
-            bx += button_w + 6;
+            bx += button_w + 4;
         }
     }
     return -1;
@@ -2487,23 +3703,72 @@ static int taskbar_window_at(int x, int y)
 static int files_click(struct Window *w, int x, int y);
 static int settings_click(struct Window *w, int x, int y);
 
+struct HoverArea { int id, x, y, w, h; };
+static struct HoverArea hover_area(int x, int y)
+{
+    int tray = tray_hover(x, y);
+    if (tray) {
+        int left = tray_damage_left();
+        return (struct HoverArea){300+tray, left, 0, (int)screen_w-left, tray_open ? TRAY_Y+TRAY_H : WM_TOP};
+    }
+    if (tray_open) return (struct HoverArea){0};
+    int bar = (int)screen_h - TASKBAR_H;
+    if (app_menu_open) {
+        int first = bar - wm_menu_height() - 4 + wm_menu_first_row(), rh = wm_menu_row_height();
+        if (x >= 20 && x < MENU_W - 4 && y >= first) {
+            int row = (y - first) / rh;
+            if (menu_item_in_row(row) >= 0)
+                return (struct HoverArea){100 + row, 20, first + row*rh, MENU_W - 24, rh};
+        }
+    }
+    if (point_in_rect(x, y, 8, bar + 7, 96, 24)) return (struct HoverArea){1,8,bar+7,96,24};
+    int task = taskbar_window_at(x, y);
+    if (task >= 0) return (struct HoverArea){10+task,TASKBAR_START_X,bar,task_workspace_x()-TASKBAR_START_X,TASKBAR_H};
+    int index = top_window_at(x, y);
+    if (index >= 0) {
+        struct Window *w = &windows[index];
+        int control = window_control_at(w, x, y);
+        { int hc = vibe_ui_client_hover(w, x, y); if (hc) return (struct HoverArea){100+hc,w->x,w->y,w->w,w->h}; }
+        if (control) return (struct HoverArea){30+index*3+control,w->x+w->w-80,w->y,78,TITLEBAR_H};
+    } else {
+        for (int i = 0; i < shortcut_count(); ++i) {
+            int iy = shortcut_y(i);
+            if (point_in_rect(x, y, 22, iy, 68, 62)) return (struct HoverArea){70+i,22,iy,68,62};
+        }
+    }
+    return (struct HoverArea){0};
+}
+
 static void mouse_press(int x, int y)
 {
+    telem_inc_wm_click();
+    if (session_dialog) { session_click(x, y); return; }
+    if (tray_click(x, y)) return;
+    if (notify_topbar_click(x, y)) return;
     int bar_y = (int)screen_h - TASKBAR_H;
     int menu_x = 8;
     int menu_h = wm_menu_height();
     int menu_y = (int)screen_h - TASKBAR_H - menu_h - 4;
     int first_row = wm_menu_first_row();
     if (app_menu_open && point_in_rect(x, y, menu_x, menu_y, MENU_W, menu_h)) {
-        int item = y >= menu_y + first_row ? (y - menu_y - first_row) / wm_menu_row_height() : -1;
+        int row = y >= menu_y + first_row ? (y - menu_y - first_row) / wm_menu_row_height() : -1;
+        int item = row >= 0 && x >= menu_x + 12 && x < menu_x + MENU_W - 12 ? menu_item_in_row(row) : -1;
         if (item >= 0 && item < MENU_ITEMS) {
             menu_index = item;
             open_menu_item(item);
         }
         return;
     }
-    if (point_in_rect(x, y, 8, bar_y + 7, 90, 24)) {
-        app_menu_open = !app_menu_open;
+    if (app_menu_open) {
+        toggle_app_menu();
+        return;
+    }
+    if (point_in_rect(x, y, 8, bar_y + 7, 96, 24)) {
+        toggle_app_menu();
+        return;
+    }
+    if (point_in_rect(x, y, task_workspace_x(), bar_y + 7, WORKSPACE_BUTTON_W, 24)) {
+        wm_change_workspace(0);
         return;
     }
     if (point_in_rect(x, y, (int)screen_w - 24, bar_y, 24, TASKBAR_H)) {
@@ -2521,14 +3786,14 @@ static void mouse_press(int x, int y)
         app_menu_open = 0;
         return;
     }
+    if (y >= bar_y) return;
     app_menu_open = 0;
     int index = top_window_at(x, y);
     if (index < 0) {
         active_window = -1;
-        for (int icon = 0; icon < 5; icon++) {
-            if (icon == 4 && (int)screen_h - TASKBAR_H <= 382) continue;
-            if (point_in_rect(x, y, 22, 66 + icon * 62, 72, 58)) {
-                if (icon == 4) doom_launch(); else open_menu_item(icon);
+        for (int icon = 0; icon < shortcut_count(); ++icon) {
+            if (point_in_rect(x, y, 22, shortcut_y(icon), 72, 58)) {
+                open_menu_item(shortcuts[icon].menu_id);
                 break;
             }
         }
@@ -2549,16 +3814,7 @@ static void mouse_press(int x, int y)
         close_window(index);
         return;
     }
-    drag_edges = 0;
-    if (!w->maximized) {
-        if (x < w->x + 5) drag_edges |= WM_RESIZE_LEFT;
-        if (x >= w->x + w->w - 5) drag_edges |= WM_RESIZE_RIGHT;
-        if (y < w->y + 4) drag_edges |= WM_RESIZE_TOP;
-        if (y >= w->y + w->h - 5) drag_edges |= WM_RESIZE_BOTTOM;
-        if (point_in_rect(x, y, w->x + w->w - 16, w->y + w->h - 16, 16, 16)) {
-            drag_edges = WM_RESIZE_RIGHT | WM_RESIZE_BOTTOM;
-        }
-    }
+    drag_edges = window_resize_edges(w, x, y);
     if (drag_edges) {
         drag_window = index;
         drag_mode = 2;
@@ -2582,8 +3838,7 @@ static void mouse_press(int x, int y)
     } else {
         drag_window = -1;
         drag_mode = 0;
-        if (w->app == APP_FILES && files_click(w, x, y)) return;
-        if (w->app == APP_SETTINGS && settings_click(w, x, y)) return;
+        if (vibe_ui_client_click(w, x, y)) return;
     }
     drag_origin_x = x;
     drag_origin_y = y;
@@ -2599,10 +3854,22 @@ static void mouse_drag(int x, int y)
         return;
     }
     struct Window *w = &windows[drag_window];
+    if (drag_mode == 3) {
+        editor_cursor = editor_position(w, x, y);
+        editor_follow_cursor = 1;
+        return;
+    }
+    if (drag_mode == 4) {
+        studio_drag(w, x, y);
+        return;
+    }
     int dx = x - drag_origin_x;
     int dy = y - drag_origin_y;
     if (dx > 4 || dx < -4 || dy > 4 || dy < -4) wm_last_title_window = -1;
     if (drag_mode == 1) {
+        int target = snap_target(x, y);
+        if (target != snap_preview) damage_all();
+        snap_preview = target;
         if (w->maximized || w->snapped) {
             int grab_x = (drag_origin_x - drag_start_x) * w->restore_w / drag_start_w;
             wm_restore_geometry(w);
@@ -2638,86 +3905,134 @@ static void mouse_drag(int x, int y)
 
 static void wm_finish_drag(int x, int y)
 {
-    if (!setting_edge_snap || drag_mode != 1 || drag_window < 0 || drag_window >= MAX_WINDOWS) return;
-    if (x == drag_origin_x && y == drag_origin_y) return;
+    if (drag_mode == 4 && drag_window >= 0 && drag_window < MAX_WINDOWS) {
+        studio_release(&windows[drag_window], x, y);
+        return;
+    }
+    if (snap_preview) damage_all();
+    snap_preview = 0;
+    int target = snap_target(x, y);
+    if (!target || drag_window >= MAX_WINDOWS) return;
     active_window = drag_window;
-    if (x < 12) wm_snap_active(-1);
-    else if (x >= (int)screen_w - 12) wm_snap_active(1);
-    else if (y <= WM_TOP && !windows[drag_window].maximized) toggle_maximize(drag_window);
+    if (target == 1) wm_snap_active(-1);
+    else if (target == 2) wm_snap_active(1);
+    else if (!windows[drag_window].maximized) toggle_maximize(drag_window);
+}
+
+#include "scroll.inc"
+
+static int mouse_event(int x, int y, int buttons, int wheel)
+{
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= (int)screen_w) x = screen_w - 1;
+    if (y >= (int)screen_h) y = screen_h - 1;
+    int moved = mouse_x != x || mouse_y != y;
+    int changed = moved ? DIRTY_CURSOR : 0;
+    if (moved && tray_open && tray_focus && tray_hover(x,y)) {
+        tray_focus = TRAY_NONE;
+        changed |= DIRTY_FULL;
+    }
+    mouse_x = ui_hover_x = x; mouse_y = ui_hover_y = y;
+    int previous = mouse_buttons;
+    mouse_prev_buttons = mouse_buttons = buttons;
+    if (login_active) {
+        if (login_pointer(x, y, (buttons & 1) && !(previous & 1))) changed |= DIRTY_FULL;
+        return changed;
+    }
+    if (lock_requested) return 0;
+    if (wheel_motion.remaining && (buttons != previous || (moved && !scroll_target_valid())))
+        scroll_cancel();
+    /* A benchmark temporarily transforms the scene. Consume the click
+     * instead of activating a control at its untransformed coordinates. */
+    if (pacing_bench_active() && (buttons || wheel)) {
+        bench_stop();
+        return DIRTY_FULL;
+    }
+    if ((buttons & 1) && !(previous & 1)) {
+        mouse_press(x, y);
+        changed |= DIRTY_FULL;
+    } else if ((previous & 1) && tray_drag(x, buttons & 1)) {
+        changed |= DIRTY_FULL;
+    } else if (!(buttons & 1) && (previous & 1)) {
+        if (canvas.visible && canvas_ui_active()) canvas_pointer(&windows[0], x, y, 0);
+        wm_finish_drag(x, y);
+        drag_window = -1; drag_mode = 0;
+        changed |= DIRTY_FULL;
+    } else if (moved && (buttons & 1) && drag_window >= 0) {
+        mouse_drag(x, y);
+        changed |= DIRTY_FULL;
+    } else if (moved && canvas.visible && canvas_ui_active() &&
+               !app_menu_open && !tray_open && !session_dialog &&
+               top_window_at(x, y) == 0) {
+        canvas_pointer(&windows[0], x, y, buttons & 1);
+        if (buttons & 1) changed |= DIRTY_FULL;
+    }
+    if ((buttons & 2) && !(previous & 2) && !session_dialog) {
+        toggle_app_menu(); changed |= DIRTY_FULL;
+    }
+    if (wheel && mouse_scroll(wheel)) changed |= DIRTY_FULL;
+    return changed;
 }
 
 static int mouse_poll(void)
 {
     int changed = 0;
-    while (inb(0x64) & 0x01) {
-        u8 status = inb(0x64);
-        if (!(status & 0x20)) {
-            break;
+    u8 ps2 = inb(0x64);
+    /* VMMouse sends an auxiliary PS/2 interrupt to announce queue data.
+       Discard those notification bytes before processing the absolute events. */
+    if (vmmouse_present) {
+        if ((ps2 & 0x21) != 0x21) return 0;
+        for (int n = 0; n < 192 && (inb(0x64) & 0x21) == 0x21; n++) (void)inb(0x60);
+        u32 status = vmware_call(VMMOUSE_CMD_STATUS, 0, NULL, NULL, NULL);
+        unsigned count = status & 0xffff;
+        if ((status & VMMOUSE_ERROR) == VMMOUSE_ERROR || (count % 4)) {
+            vmware_call(VMMOUSE_CMD_COMMAND, VMMOUSE_SUB_DISABLE, NULL, NULL, NULL);
+            mouse_buttons = mouse_prev_buttons = mouse_packet_index = 0;
+            drag_window = -1; drag_mode = 0;
+            vmmouse_init();
+            return DIRTY_FULL;
         }
-        u8 data = inb(0x60);
-        if (mouse_packet_index == 0 && !(data & 0x08)) {
-            continue;
+        for (unsigned n = 0; n < count; n += 4) {
+            u32 bx, cx, dz;
+            u32 event = vmware_call(VMMOUSE_CMD_DATA, 4, &bx, &cx, &dz);
+            int relative = (event & VMMOUSE_REL_FLAG) != 0;
+            int x = relative ? mouse_x + (int)bx : (int)((bx & 65535u) * (screen_w - 1) / 65535u);
+            int y = relative ? mouse_y - (int)cx : (int)((cx & 65535u) * (screen_h - 1) / 65535u);
+            int buttons = ((event & 0x20) != 0) | (((event & 0x10) != 0) << 1) | (((event & 8) != 0) << 2);
+            changed |= mouse_event(x, y, buttons, (signed char)dz);
         }
-        mouse_packet[mouse_packet_index++] = data;
-        if (mouse_packet_index == 3) {
-            int dx = (int)mouse_packet[1];
-            int dy = (int)mouse_packet[2];
-            int old_x = mouse_x;
-            int old_y = mouse_y;
-            int moved;
-            if (mouse_packet[0] & 0x10) dx -= 256;
-            if (mouse_packet[0] & 0x20) dy -= 256;
-            mouse_x += dx;
-            mouse_y -= dy;
-            if (mouse_x < 0) mouse_x = 0;
-            if (mouse_y < 0) mouse_y = 0;
-            if (mouse_x > (int)screen_w - 2) mouse_x = (int)screen_w - 2;
-            if (mouse_y > (int)screen_h - 2) mouse_y = (int)screen_h - 2;
-            mouse_buttons = mouse_packet[0] & 0x07;
-            moved = old_x != mouse_x || old_y != mouse_y;
-            if ((mouse_buttons & 1) && !(mouse_prev_buttons & 1)) {
-                mouse_press(mouse_x, mouse_y);
-                changed |= DIRTY_FULL;
-            } else if ((mouse_buttons & 1) && (mouse_prev_buttons & 1)) {
-                if (drag_window >= 0 && moved) {
-                    mouse_drag(mouse_x, mouse_y);
-                    changed |= DIRTY_FULL;
-                } else if (moved) {
-                    if (!(changed & DIRTY_CURSOR)) {
-                        cursor_dirty_x = old_x;
-                        cursor_dirty_y = old_y;
-                    }
-                    changed |= DIRTY_CURSOR;
-                }
-            } else if (!(mouse_buttons & 1) && (mouse_prev_buttons & 1)) {
-                wm_finish_drag(mouse_x, mouse_y);
-                drag_window = -1;
-                drag_mode = 0;
-                changed |= DIRTY_FULL;
-            } else if (moved) {
-                if (!(changed & DIRTY_CURSOR)) {
-                    cursor_dirty_x = old_x;
-                    cursor_dirty_y = old_y;
-                }
-                changed |= DIRTY_CURSOR;
-            }
-            mouse_prev_buttons = mouse_buttons;
-            mouse_packet_index = 0;
-        }
+        return changed;
+    }
+    int want = mouse_has_wheel ? 4 : 3;
+    for (int n = 0; n < 192 && (inb(0x64) & 0x21) == 0x21; n++) {
+        u8 byte = inb(0x60);
+        if (!mouse_packet_index && !(byte & 8)) continue;
+        mouse_packet[mouse_packet_index++] = byte;
+        if (mouse_packet_index != want) continue;
+        mouse_packet_index = 0;
+        u8 flags = mouse_packet[0];
+        int dx = flags & 0xc0 ? 0 : (int)mouse_packet[1] - ((flags & 16) ? 256 : 0);
+        int dy = flags & 0xc0 ? 0 : (int)mouse_packet[2] - ((flags & 32) ? 256 : 0);
+        int wheel = mouse_has_wheel ? (mouse_packet[3] & 15) : 0;
+        if (wheel & 8) wheel -= 16;
+        changed |= mouse_event(mouse_x + dx, mouse_y - dy, flags & 7, wheel);
     }
     return changed;
 }
 
-static int keyboard_event(void)
+static int keyboard_decode(u8 sc)
 {
-    u8 sc;
-    u8 status = inb(0x64);
-    if (!(status & 1) || (status & 0x20)) {
+    if ((sc & 0x7f) == 0x1d || (sc & 0x7f) == 0x38) {
+        int *modifier = (sc & 0x7f) == 0x1d ? &keyboard_ctrl : &keyboard_alt;
+        int side = keyboard_extended ? 2 : 1;
+        if (sc & 0x80) *modifier &= ~side;
+        else { *modifier |= side; a11y_handle_modifier((sc & 0x7f) == 0x1d ? 1 : 2, 1); }
+        if (!keyboard_alt) switch_count = 0;
+        keyboard_extended = 0;
         return KEY_NONE;
     }
-    sc = inb(0x60);
-    if (sc == 0x1d || sc == 0x9d) { keyboard_ctrl = sc == 0x1d; keyboard_extended = 0; return KEY_NONE; }
-    if (sc == 0x38 || sc == 0xb8) { keyboard_alt = sc == 0x38; return KEY_NONE; }
+    if (sc == 0x3a) { keyboard_caps ^= 1; return KEY_NONE; }
     if (sc == 0xE0) {
         keyboard_extended = 1;
         return KEY_NONE;
@@ -2725,13 +4040,18 @@ static int keyboard_event(void)
     if (sc & 0x80) {
         u8 released = sc & 0x7F;
         if (released == 0x2A || released == 0x36) {
-            keyboard_shift = 0;
+            keyboard_shift &= ~(released == 0x2a ? 1 : 2);
         }
         keyboard_extended = 0;
         return KEY_NONE;
     }
     if (keyboard_extended) {
         keyboard_extended = 0;
+        if (sc == 0x47) return KEY_HOME;
+        if (sc == 0x4f) return KEY_END;
+        if (sc == 0x53) return KEY_DELETE;
+        if (sc == 0x49) return KEY_PGUP;
+        if (sc == 0x51) return KEY_PGDOWN;
         if (sc == 0x48) {
             return KEY_UP;
         }
@@ -2747,7 +4067,8 @@ static int keyboard_event(void)
         return KEY_NONE;
     }
     if (sc == 0x2A || sc == 0x36) {
-        keyboard_shift = 1;
+        keyboard_shift |= sc == 0x2a ? 1 : 2;
+        a11y_handle_modifier(0, 1);
         return KEY_NONE;
     }
     if (sc == 0x1C) {
@@ -2811,35 +4132,48 @@ static int keyboard_event(void)
         [0x2F] = 'V', [0x30] = 'B', [0x31] = 'N', [0x32] = 'M',
         [0x33] = '<', [0x34] = '>', [0x35] = '?', [0x39] = ' '
     };
-    if (keyboard_ctrl && normal[sc] >= 'a' && normal[sc] <= 'z') return normal[sc] - 'a' + 1;
-    return keyboard_shift && shifted[sc] ? shifted[sc] : normal[sc];
+    int eff_ctrl = keyboard_ctrl || a11y_sticky_ctrl;
+    int eff_shift = keyboard_shift || a11y_sticky_shift;
+    int decoded = 0;
+    if (eff_ctrl && normal[sc] >= 'a' && normal[sc] <= 'z') decoded = normal[sc] - 'a' + 1;
+    else if (keyboard_caps && normal[sc] >= 'a' && normal[sc] <= 'z')
+        decoded = eff_shift ? normal[sc] : normal[sc] - 'a' + 'A';
+    else decoded = eff_shift && shifted[sc] ? shifted[sc] : normal[sc];
+    if (decoded && a11y_sticky_keys) a11y_consume_sticky();
+    return decoded;
 }
 
 unsigned doom_platform_ticks_ms(void) { return platform_ticks_ms(); }
 void doom_platform_log(const char *message) { serial_puts(message); }
+int doom_platform_read_sectors(unsigned lba, unsigned count, void *out) { return ata_read_sectors(lba, count, out); }
 int doom_platform_read_sector(unsigned lba, void *sector) { return ata_read_sector(lba, sector); }
 int doom_platform_write_sector(unsigned lba, const void *sector) { return ata_write_sector(lba, sector); }
 
+#include "game-window.inc"
+
 void doom_platform_pump(void)
 {
-    /* Preserve PS/2 make AND break events; DOOM needs held key state. */
+    /* The desktop owns PS/2 while the windowed engine is ticking. It
+     * delivers raw game keys once per frame and keeps mouse packet framing. */
+    if (doom_windowed || doom_suspended) return;
     for (int i = 0; i < 128 && (inb(0x64) & 1); i++) {
         u8 status = inb(0x64);
         u8 sc = inb(0x60);
         if (status & 0x20) continue;
-        if (sc == 0x58) {
-            doom_stop();
-            doom_suspended = 1;
-            keyboard_alt = 0;
-            frame_invalid = 1;
-        } else if (!doom_suspended) {
-            doom_key(sc);
+        int key = keyboard_decode(sc);
+        if (sc == 0x58) { game_suspend_to_desktop(); break; }
+        if (sc == 0x57 || (keyboard_alt && key == KEY_TAB)) {
+            game_set_windowed(1);
+            if (key == KEY_TAB) { wm_alt_tab(0); doom_stop(); doom_suspended = 1; }
+            break;
         }
+        doom_key(sc);
     }
 }
 
 static void doom_present(void)
 {
+    gpu_stack_count = 0;
     const u32 *src = doom_framebuffer();
     if (!src) return;
     int scale = (int)screen_w / DOOM_WIDTH;
@@ -2851,7 +4185,7 @@ static void doom_present(void)
     graphics_reset_clip();
     if (frame_invalid) {
         fill_rect(0, 0, screen_w, screen_h, RGB(6, 10, 16));
-        draw_text(12, 10, "DOOM / ORIGINAL ENGINE     F12: DESKTOP     ARROWS: MOVE  CTRL: FIRE  SPACE: USE", RGB(174, 196, 213), RGB(6, 10, 16));
+        draw_text(12, 10, "DOOM   F11 WINDOW   F12 DESKTOP   ARROWS MOVE   CTRL FIRE   SPACE USE", RGB(174, 196, 213), RGB(6, 10, 16));
     }
     for (int y = 0; y < DOOM_HEIGHT; y++) {
         int py = top + y * scale;
@@ -2868,12 +4202,7 @@ static void doom_present(void)
             __asm__ volatile ("rep movsl" : "+D"(row), "+S"(first), "+c"(count) : : "memory");
         }
     }
-    doom_frame_count++;
-    u32 elapsed = platform_ticks_ms() - doom_sample_ms;
-    if (elapsed >= 1000) {
-        doom_fps = (doom_frame_count - doom_sample_frames) * 1000 / elapsed;
-        doom_sample_ms = platform_ticks_ms(); doom_sample_frames = doom_frame_count;
-    }
+    game_count_frame();
     if (screen_w >= 800) {
         char fps[24] = "FPS "; append_u32(fps, sizeof(fps), doom_fps);
         fill_rect((int)screen_w - 88, 8, 88, FONT_H, RGB(6, 10, 16));
@@ -2881,31 +4210,68 @@ static void doom_present(void)
     }
     /* Every gameplay frame changes most of this viewport. A contiguous blit
        is cheaper than scanning a full desktop of damage tiles at 35 Hz. */
+    if (desktop_gpu) {
+        if (gpu_cursor_visible) {
+            vgpu_cursor(mouse_x, mouse_y, 0, NULL);
+            gpu_cursor_visible = 0;
+        }
+        if (gpu_flip(0, 0, screen_w, screen_h, 0.f)) {
+            frame_invalid = 0;
+            return;
+        }
+    }
     if (frame_invalid) present_frame();
     else {
         present_rect(left, top, width, height);
         if (screen_w >= 800) present_rect((int)screen_w - 88, 8, 88, FONT_H);
         presented_kib += (u32)(width * height * bytes_per_pixel) / 1024;
     }
+    svga_flush();
 }
 
 static void doom_launch(void)
 {
     if (!doom_memory_ready) {
+        app_menu_open = 0; open_app(APP_TERMINAL);
         term_println("DOOM needs 128 MiB VM memory (contiguous RAM through 96 MiB).");
         return;
     }
+    app_menu_open = 0;
+    sound_media_stop();
+    if (gpu_stack_count) {
+        if (gpu_readback((u32 *)SHADOWBUFFER_ADDR, screen_w * screen_h))
+            k_memcpy(backbuffer, (u32 *)SHADOWBUFFER_ADDR, screen_w * screen_h * 4);
+        else if (!gpu_active()) gpu_fallback();
+        gpu_stack_count = 0;
+    }
+    graphics_reset_clip();
+    int panel_w = screen_w < 320 ? (int)screen_w - 12 : 280;
+    int panel_x = ((int)screen_w - panel_w) / 2, panel_y = (int)screen_h / 2 - 25;
+    ui_panel(panel_x, panel_y, panel_w, 50, RGB(28, 47, 64), accent_color());
+    wm_text_fit(panel_x + 14, panel_y + 19, panel_w - 28,
+                doom_suspended ? "RESUMING DOOM..." : "STARTING DOOM...", RGB(244, 247, 249), RGB(28, 47, 64));
+    if (!desktop_gpu || !gpu_flip(0, 0, screen_w, screen_h, 0.f)) {
+        present_rect(panel_x, panel_y, panel_w, 50);
+        svga_flush();
+    }
     doom_suspended = 0;
-    keyboard_shift = keyboard_ctrl = keyboard_extended = keyboard_alt = 0;
+    switch_count = keyboard_shift = keyboard_ctrl = keyboard_extended = keyboard_alt = 0;
     mouse_packet_index = 0;
     drag_window = -1;
     if (!doom_start()) {
+        frame_invalid = 1; open_app(APP_TERMINAL);
+        activity_note(doom_status());
         term_println(doom_status());
-        term_println("On host: make doom-image (Freedoom), or make doom-image WAD=/path/doom.wad");
+        if (!doom_has_wad()) term_println("On host: make doom-image (Freedoom), or make doom-image WAD=/path/doom.wad");
         return;
     }
+    struct Window *game = &windows[window_for_app(APP_DOOM)];
+    game->closed = 0;
+    game->workspace = current_workspace;
+    if (doom_windowed) bring_to_front(window_for_app(APP_DOOM));
+    else minimize_window(window_for_app(APP_DOOM));
     app_menu_open = 0;
-    frame_invalid = 1;
+    frame_invalid = doom_view_transition = 1;
     doom_sample_ms = platform_ticks_ms(); doom_sample_frames = doom_frame_count;
     serial_puts("DOOM active; F12 returns to desktop\n");
 }
@@ -2917,8 +4283,14 @@ static void cmd_video(void)
     append_u32(line, sizeof(line), screen_h); append_str(line, sizeof(line), "x");
     append_u32(line, sizeof(line), screen_bpp); append_str(line, sizeof(line), ", pitch ");
     append_u32(line, sizeof(line), screen_pitch); term_println(line);
-    term_println("Software compositor, 32x32 damage tiles, 60 Hz desktop frame limit.");
-    term_println("Host: make VIDEO_WIDTH=1920 VIDEO_HEIGHT=1080 (reboot to apply).");
+    if (desktop_gpu) {
+        term_println("VirtIO GPU / VirGL 3D compositor, glass and perspective.");
+        if (gpu_layered) term_println("GPU window layers and cached motion.");
+        term_println(gpu_cursor_soft ? "Composited pointer" : "Hardware pointer");
+    } else if (display_device == DISPLAY_VMWARE) svga_describe();
+    else term_println("Software compositor, 32x32 damage tiles.");
+    pacing_status();
+    term_println("DISPLAY opens the live resolution picker.");
 }
 
 static void cmd_perf(void)
@@ -2926,6 +4298,7 @@ static void cmd_perf(void)
     char line[128] = "Desktop frames: ";
     append_u32(line, sizeof(line), frame_count); append_str(line, sizeof(line), "; last composition ms: ");
     append_u32(line, sizeof(line), frame_time_ms); term_println(line);
+    pacing_stats();
     str_copy(line, "Presented KiB: ", sizeof(line)); append_u32(line, sizeof(line), presented_kib);
     append_str(line, sizeof(line), "; DOOM frames: "); append_u32(line, sizeof(line), doom_frame_count);
     term_println(line);
@@ -2969,7 +4342,94 @@ static void print_node_listing_line(int node)
 
 static void cmd_ls(const char *path)
 {
+#if !__STDC_HOSTED__
+    if (path && (str_eq_ci(path, "/proc") || str_eq_ci(path, "/proc/"))) {
+        static const char *const proc_names[] = {
+            "sysinfo", "files", "apps", "windows", "events",
+            "klog", "telemetry", "mixer", "snapshots", "vpkg", "disks"
+        };
+        term_println("DIR  ../");
+        for (unsigned i = 0; i < sizeof(proc_names) / sizeof(proc_names[0]); i++) {
+            term_print("PROC ");
+            term_println(proc_names[i]);
+        }
+        return;
+    }
+#endif
     int node = path && *path ? fs_resolve(path) : cwd_node;
+    int any = 0;
+#if !__STDC_HOSTED__
+    char abs_dir[128];
+    abs_dir[0] = 0;
+    if (node >= 0) {
+        if (fs_is_file(node)) {
+            print_node_listing_line(node);
+            return;
+        }
+        fs_path_for_node(node, abs_dir, sizeof(abs_dir));
+    } else if (path && path[0] == '/') {
+        str_copy(abs_dir, path, sizeof(abs_dir));
+    } else {
+        term_println("NOT FOUND");
+        return;
+    }
+    if (node != FS_ROOT) {
+        term_println("DIR  ../");
+    }
+    if (node >= 0) {
+        for (int i = 0; i < FS_MAX_NODES; i++) {
+            if (fs_dir[i].used && i != node && fs_dir[i].parent == (u16)node) {
+                print_node_listing_line(i);
+                any = 1;
+            }
+        }
+    }
+    /* Overlay read-only AppFS entries when listing /bin or /share subdirs. */
+    {
+        char pfx[128];
+        str_copy(pfx, abs_dir, sizeof(pfx));
+        int plen = k_strlen(pfx);
+        while (plen > 1 && pfx[plen - 1] == '/') pfx[--plen] = 0;
+        if (str_eq_ci(pfx, "/bin") || str_eq_ci(pfx, "/share") ||
+            (plen > 7 && pfx[0] == '/' &&
+             upper_char(pfx[1]) == 'S' && upper_char(pfx[2]) == 'H' &&
+             upper_char(pfx[3]) == 'A' && upper_char(pfx[4]) == 'R' &&
+             upper_char(pfx[5]) == 'E' && pfx[6] == '/')) {
+            append_str(pfx, sizeof(pfx), "/");
+            plen = k_strlen(pfx);
+            unsigned total = appfs_count();
+            for (unsigned i = 0; i < total; i++) {
+                AppFile af;
+                if (!appfs_entry(i, &af)) break;
+                int match = 1;
+                for (int k = 0; k < plen; k++) {
+                    if (upper_char(af.path[k]) != upper_char(pfx[k])) { match = 0; break; }
+                }
+                if (!match) continue;
+                const char *rest = af.path + plen;
+                int has_slash = 0;
+                for (int k = 0; rest[k]; k++) if (rest[k] == '/') { has_slash = 1; break; }
+                if (has_slash || !rest[0]) continue;
+                char line[96];
+                line[0] = 0;
+                append_str(line, sizeof(line), "FILE ");
+                append_str(line, sizeof(line), rest);
+                append_str(line, sizeof(line), "  ");
+                append_u32(line, sizeof(line), af.size);
+                append_str(line, sizeof(line), "B");
+                term_println(line);
+                any = 1;
+            }
+            if (node < 0 && !any) {
+                term_println("NOT FOUND");
+                return;
+            }
+        } else if (node < 0) {
+            term_println("NOT FOUND");
+            return;
+        }
+    }
+#else
     if (node < 0) {
         term_println("NOT FOUND");
         return;
@@ -2978,7 +4438,6 @@ static void cmd_ls(const char *path)
         print_node_listing_line(node);
         return;
     }
-    int any = 0;
     if (node != FS_ROOT) {
         term_println("DIR  ../");
     }
@@ -2988,6 +4447,7 @@ static void cmd_ls(const char *path)
             any = 1;
         }
     }
+#endif
     if (!any) {
         term_println("EMPTY");
     }
@@ -3142,6 +4602,18 @@ static int split_args(char *line, char **argv, u8 *kinds, int max)
     return argc;
 }
 
+static void cmd_identity(int argc, char **argv)
+{
+    if (argc != 1) { term_println("This command takes no arguments."); return; }
+    if (str_eq_ci(argv[0], "whoami")) term_println(account_name(account_current()));
+    else if (str_eq_ci(argv[0], "helpapp")) help_open();
+    else if (shell_script_depth) term_println("Use an interactive Terminal for account changes.");
+    else if (str_eq_ci(argv[0], "lock")) session_lock();
+    else if (account_current() != 0) term_println("Only the administrator can add accounts.");
+    else if (account_count() >= ACCOUNT_LIMIT) term_println("All account slots are in use.");
+    else lock_requested = 2;
+}
+
 static void shell_execute(char *line);
 
 static void shell_join(char *out, int max, int argc, char **argv, int first)
@@ -3174,14 +4646,77 @@ static int shell_parse_count(const char *text, u32 *value)
     return 1;
 }
 
+/* Independent versioned record. One preference change cannot reset others. */
+static void sound_prefs_load(void)
+{
+    u8 record[3]; u32 size;
+    if (fs_read_file("/etc/audio.cfg", record, sizeof(record), &size) &&
+        size == sizeof(record) && record[0] == 1 && record[1] <= 100 && record[2] <= 1)
+        audio_set_master(record[1], record[2]);
+}
+
+static void sound_change(int volume, int mute)
+{
+    audio_set_master(volume, mute);
+    u8 record[] = {1, (u8)audio_volume(), (u8)audio_muted()};
+    sound_prefs_error = !fs_write_file("/etc/audio.cfg", record, sizeof(record));
+    if (sound_prefs_error) term_println("Audio changed for this session. Saving preferences failed.");
+}
+
+static void cmd_sound(int argc, char **argv)
+{
+    u32 level;
+    if (argc == 2 && str_eq_ci(argv[1], "stop")) {
+        sound_media_stop(); term_println("Playback stopped."); return;
+    }
+    if (argc == 2 && str_eq_ci(argv[1], "demo")) {
+        media_size = 0; media_name[0] = 0; sound_play_selected();
+        term_println(media_message ? media_message : "Playing Blue Hour"); return;
+    }
+    if (argc == 3 && str_eq_ci(argv[1], "play")) {
+        if (!sound_load_node(fs_resolve(argv[2]))) term_println("Choose a .mid, .midi or .wav file.");
+        else term_println(media_message ? media_message : media_name);
+        return;
+    }
+    if (argc == 2 && str_eq_ci(argv[1], "test")) {
+        if (!audio_available()) term_println(audio_output());
+        else if (audio_muted() || !audio_volume()) term_println("Silent. Unmute or increase master volume.");
+        else { audio_test(); term_println("Playing test tone"); }
+        return;
+    }
+    if (argc == 2 && str_eq_ci(argv[1], "mute")) sound_change(audio_volume(), 1);
+    else if (argc == 2 && str_eq_ci(argv[1], "unmute")) sound_change(audio_volume(), 0);
+    else if (argc == 2 && shell_parse_count(argv[1], &level) && level <= 100)
+        sound_change((int)level, audio_muted());
+    else if (argc != 1) { term_println("Usage: sound [0-100 | mute | unmute | test | demo | play FILE | stop]"); return; }
+    term_println(audio_output());
+    shell_number("Master volume: ", (u32)audio_volume(), audio_muted() ? "% (muted)" : "%");
+}
+
 static int shell_read(const char *path, u32 *size)
 {
-    if (!fs_read_file(path, file_buf, FS_FILE_MAX, size)) {
-        term_println("ERROR: FILE NOT FOUND OR UNREADABLE");
-        return 0;
+    if (fs_read_file(path, file_buf, FS_FILE_MAX, size)) {
+        file_buf[*size] = 0;
+        return 1;
     }
-    file_buf[*size] = 0;
-    return 1;
+#if !__STDC_HOSTED__
+    AppFile app;
+    if (appfs_open(path, &app) && app.size <= FS_FILE_MAX &&
+        appfs_load(&app, file_buf, FS_FILE_MAX)) {
+        *size = app.size;
+        file_buf[*size] = 0;
+        return 1;
+    }
+    unsigned psize = 0;
+    if (x64_proc_generate(path, &psize) && psize <= FS_FILE_MAX) {
+        if (psize) k_memcpy(file_buf, x64_proc_buf, psize);
+        *size = psize;
+        file_buf[*size] = 0;
+        return 1;
+    }
+#endif
+    term_println("ERROR: FILE NOT FOUND OR UNREADABLE");
+    return 0;
 }
 
 static void shell_print_bytes(const u8 *data, u32 size)
@@ -3368,21 +4903,33 @@ static void cmd_source(const char *path)
     shell_script_depth--;
 }
 
+#include "shell_extra.inc"
+#if !__STDC_HOSTED__
+#include "sshd.inc"
+#endif
+
 static void shell_dispatch(int argc, char **argv)
 {
     char text[INPUT_MAX];
     if (str_eq_ci(argv[0], "help")) {
+        term_println("SESSION: WHOAMI LOCK ADDUSER HELPAPP");
         term_println("FILES: PWD CD LS TREE STAT NODES DF DU FIND");
+        term_println("PROGRAMS: PROGRAMS, RUN NAME [ARGS], STOP");
+        term_println("DEVELOPMENT: CC SOURCE.C /HOME/USER/PROGRAM, CODEX HELP");
         term_println("TEXT: CAT WRITE APPEND ECHO GREP WC HEAD TAIL HEXDUMP");
         term_println("EDIT: TOUCH CP MV RM MKDIR RMDIR EDIT OPEN");
-        term_println("SYSTEM: UNAME UPTIME FREE VIDEO PERF SYNC REBOOT");
-        term_println("DESKTOP: APPS FILES SETTINGS SYSTEM ABOUT DOOM");
+        term_println("SYSTEM: UNAME UPTIME FREE VIDEO DISPLAY PERF SYNC REBOOT SHUTDOWN");
+        term_println("GRAPHICS: REFRESH [60|120]  BENCH [FULL] [60|120]  BENCH STOP");
+        term_println("DESKTOP: APPS FILES SETTINGS SYSTEM ABOUT DOOM SOUND SCREENSHOT");
+        term_println("EDITOR: EDIT PATH, SAVEAS NEW-PATH. JOBS: ANALYZE PATH.");
         term_println("WINDOWS: SNAP LEFT|RIGHT|RESTORE, TILE, CASCADE");
         term_println("SHELL: CLEAR HISTORY SOURCE FILE, FORMAT CONFIRM");
         term_println("QUOTES: 'LITERAL' OR \"TEXT WITH \\n ESCAPES\"");
         term_println("CHAIN: CMD; CMD  REDIRECT: CMD > FILE / >> FILE");
         term_println("UP/DOWN HISTORY, LEFT/RIGHT EDIT, TAB COMPLETES");
         term_println("CTRL+A/E HOME/END, CTRL+U CLEAR, CTRL+L SCREEN");
+    } else if (str_eq_ci(argv[0], "sound")) {
+        cmd_sound(argc, argv);
     } else if (str_eq_ci(argv[0], "clear")) {
         term_clear();
     } else if (str_eq_ci(argv[0], "pwd")) {
@@ -3472,18 +5019,42 @@ static void shell_dispatch(int argc, char **argv)
         shell_join(text, sizeof(text), argc, argv, 1);
         term_println(text);
     } else if (str_eq_ci(argv[0], "uname")) {
-        term_println("VibeOS 0.2 i386 - FREESTANDING 32-BIT KERNEL");
+        build_label(text, sizeof(text));
+        term_println(text);
     } else if (str_eq_ci(argv[0], "uptime")) {
         u32 seconds = platform_ticks_ms() / 1000u;
         shell_number("UPTIME SECONDS: ", seconds, "");
     } else if (str_eq_ci(argv[0], "free")) {
         cmd_free();
+    } else if (str_eq_ci(argv[0], "programs") || str_eq_ci(argv[0], "run") || str_eq_ci(argv[0], "stop")) {
+        cmd_native(argc, argv);
+    } else if (str_eq_ci(argv[0], "cc")) {
+        argv[0] = "cc";
+        const char *err = native_start(argc, (const char *const *)argv, &x64_services, NULL);
+        if (err) term_println(err);
+    } else if (str_eq_ci(argv[0], "vibe")) {
+        argv[0] = "vibe";
+        const char *err = native_start(argc, (const char *const *)argv, &x64_services, NULL);
+        if (err) term_println(err);
+    } else if (str_eq_ci(argv[0], "git")) {
+        argv[0] = "git";
+        const char *err = native_start(argc, (const char *const *)argv, &x64_services, NULL);
+        if (err) term_println(err);
+    } else if (str_eq_ci(argv[0], "codex")) {
+        cmd_codex(argc, argv);
+    } else if (str_eq_ci(argv[0], "lock") || str_eq_ci(argv[0], "whoami") ||
+               str_eq_ci(argv[0], "adduser") || str_eq_ci(argv[0], "helpapp")) {
+        cmd_identity(argc, argv);
     } else if (str_eq_ci(argv[0], "video")) {
         cmd_video();
+    } else if (str_eq_ci(argv[0], "readback")) {
+        gpu_snapshot();
     } else if (str_eq_ci(argv[0], "perf")) {
         cmd_perf();
+    } else if (str_eq_ci(argv[0], "refresh") || str_eq_ci(argv[0], "bench")) {
+        cmd_pacing(argc, argv);
     } else if (str_eq_ci(argv[0], "sync")) {
-        term_println(fs_flush_dir() ? "SYNCED (WRITES ARE IMMEDIATE)" : "DISK ERROR");
+        term_println(ata_flush() ? "SYNCED (WRITES ARE IMMEDIATE)" : "DISK ERROR");
     } else if (str_eq_ci(argv[0], "history")) {
         for (int i = 0; i < shell_history_count; i++) {
             text[0] = 0;
@@ -3504,9 +5075,28 @@ static void shell_dispatch(int argc, char **argv)
     } else if (str_eq_ci(argv[0], "cascade")) {
         wm_cascade();
     } else if (str_eq_ci(argv[0], "doom")) {
+        if (argc == 2 && str_eq_ci(argv[1], "window")) doom_windowed = 1;
+        else if (argc == 2 && str_eq_ci(argv[1], "fullscreen")) doom_windowed = 0;
+        else if (argc != 1) { term_println("Usage: doom [window | fullscreen]"); return; }
         doom_launch();
+    } else if (str_eq_ci(argv[0], "net")) {
+        cmd_network(argc, argv);
+    } else if (str_eq_ci(argv[0], "browser")) {
+        if (argc > 2) term_println("Usage: browser [URL]");
+        else {
+            open_app(APP_BROWSER);
+            if (argc == 2) browser_go(argv[1]);
+        }
     } else if (str_eq_ci(argv[0], "gui") || str_eq_ci(argv[0], "apps")) {
         app_menu_open = 1;
+    } else if (str_eq_ci(argv[0], "analyze")) {
+        if (argc != 2) term_println("Usage: analyze PATH");
+        else job_start(fs_resolve(argv[1]), NULL);
+    } else if (str_eq_ci(argv[0], "jobcheck")) {
+        if (argc != 2) term_println("Usage: jobcheck fault | bounds | loop");
+        else job_start(-1, argv[1]);
+    } else if (str_eq_ci(argv[0], "screenshot")) {
+        files_screenshot(0);
     } else if (str_eq_ci(argv[0], "files")) {
         open_app(APP_FILES);
     } else if (str_eq_ci(argv[0], "settings")) {
@@ -3514,28 +5104,54 @@ static void shell_dispatch(int argc, char **argv)
     } else if (str_eq_ci(argv[0], "system")) {
         open_app(APP_SYSTEM);
     } else if (str_eq_ci(argv[0], "about")) {
-        open_app(APP_ABOUT);
+        help_open();
     } else if (str_eq_ci(argv[0], "edit")) {
         if (argc != 2) term_println("USAGE: EDIT FILE");
         else if (editor_open_path(argv[1])) open_app(APP_EDITOR);
-        else term_println("FAILED");
+        else term_println(editor_status ? editor_status : "Could not open document.");
+    } else if (str_eq_ci(argv[0], "saveas")) {
+        if (argc != 2) term_println("USAGE: SAVEAS NEW-PATH");
+        else if (editor_node < 0) term_println("No open document.");
+        else if (fs_resolve(argv[1]) >= 0) term_println("Name in use. Choose a new filename.");
+        else if (!fs_write_file(argv[1], (const u8 *)editor_buf, editor_len))
+            term_println("Save failed. Your edits are still in Editor.");
+        else {
+            editor_pending = EDITOR_NO_ACTION;
+            editor_node = fs_resolve(argv[1]);
+            fs_path_for_node(editor_node, editor_path, sizeof(editor_path));
+            str_copy(editor_saved_text, editor_buf, sizeof(editor_saved_text));
+            editor_dirty = 0;
+            editor_status = "Document saved.";
+            term_println("DOCUMENT SAVED");
+        }
     } else if (str_eq_ci(argv[0], "open")) {
         if (argc != 2) term_println("USAGE: OPEN PATH");
         else {
             int node = fs_resolve(argv[1]);
-            if (fs_is_dir(node)) { files_dir = node; files_selection = 0; open_app(APP_FILES); }
-            else if (fs_is_file(node)) { editor_load_node(node); open_app(APP_EDITOR); }
+            if (fs_is_dir(node)) { files_show_folder(node, -1); open_app(APP_FILES); }
+            else if (fs_is_file(node)) files_open_item(node);
             else term_println("NOT FOUND");
         }
     } else if (str_eq_ci(argv[0], "format")) {
         if (argc != 2 || !str_eq_ci(argv[1], "confirm")) {
             term_println("ERASES ALL VIBEFS FILES. TYPE FORMAT CONFIRM.");
         } else {
-            fs_format(); fs_load_dir(); cwd_node = FS_ROOT; files_dir = FS_ROOT;
+            if (!fs_format() || !fs_mount()) { term_println("FORMAT FAILED"); return; }
+            cwd_node = FS_ROOT; files_dir = FS_ROOT;
             files_selection = 0; editor_load_node(-1); term_println("FORMATTED");
         }
-    } else if (str_eq_ci(argv[0], "reboot")) {
-        outb(0x64, 0xFE);
+    } else if (str_eq_ci(argv[0], "hostclip")) {
+        host_clipboard(argc == 2 ? argv[1] : "");
+    } else if (str_eq_ci(argv[0], "display")) {
+        display_choose();
+    } else if (str_eq_ci(argv[0], "reboot") || str_eq_ci(argv[0], "shutdown")) {
+        power_request(str_eq_ci(argv[0], "reboot"));
+    } else if (shell_dispatch_extra(argc, argv)) {
+#if !__STDC_HOSTED__
+    } else if (vpkg_exists(argv[0])) {
+        const char *err = native_start(argc, (const char *const *)argv, &x64_services, NULL);
+        if (err) term_println(err);
+#endif
     } else {
         term_print("UNKNOWN COMMAND: "); term_println(argv[0]);
     }
@@ -3543,6 +5159,9 @@ static void shell_dispatch(int argc, char **argv)
 
 static void shell_execute_segment(char *line)
 {
+    char expanded[INPUT_MAX];
+    shell_expand_vars(line, expanded, sizeof(expanded));
+    line = expanded;
     char *argv[SHELL_ARG_MAX];
     u8 kinds[SHELL_ARG_MAX];
     int argc = split_args(line, argv, kinds, SHELL_ARG_MAX);
@@ -3561,7 +5180,20 @@ static void shell_execute_segment(char *line)
         }
         redirect = i; append = kinds[i] == 2; target = argv[i + 1];
     }
-    if (redirect < 0) { shell_dispatch(argc, argv); return; }
+    if (redirect < 0) {
+        if (shell_run_alias(argc, argv)) return;
+        shell_dispatch(argc, argv);
+        return;
+    }
+    if (str_eq_ci(argv[0], "run") || str_eq_ci(argv[0], "cc") ||
+        str_eq_ci(argv[0], "vibe") || str_eq_ci(argv[0], "git")) {
+        term_println("Native programs run asynchronously. Output goes to Terminal.");
+        return;
+    }
+    if (str_eq_ci(argv[0], "codex")) {
+        term_println("Codex requires an interactive Terminal command.");
+        return;
+    }
     int parent;
     char name[FS_NAME_MAX + 1];
     if (!fs_parent_and_name(target, &parent, name, sizeof(name)) || fs_is_dir(fs_resolve(target))) {
@@ -3664,9 +5296,11 @@ static void shell_complete(void)
     static const char *commands[] = {
         "help", "clear", "pwd", "cd", "ls", "tree", "stat", "nodes", "df", "du", "find",
         "cat", "touch", "write", "append", "cp", "mv", "rm", "mkdir", "rmdir", "echo", "grep",
-        "wc", "head", "tail", "hexdump", "uname", "uptime", "free", "video", "perf", "sync",
-        "history", "source", "snap", "tile", "cascade", "doom", "apps", "files", "settings",
-        "system", "about", "edit", "open", "format", "reboot"
+        "wc", "head", "tail", "hexdump", "uname", "uptime", "free", "video", "perf", "refresh", "bench", "sync",
+        "programs", "run", "stop", "cc", "vibe", "git", "codex", "readback", "whoami", "lock", "adduser", "helpapp",
+        "theme", "font", "wallpaper", "mixer", "log", "telemetry", "debug", "vpkg", "sshd", "snapshot", "sysupdate", "install",
+        "history", "source", "sound", "browser", "net", "snap", "tile", "cascade", "doom", "apps", "files", "settings",
+        "system", "about", "edit", "saveas", "screenshot", "analyze", "jobcheck", "open", "format", "reboot", "shutdown", "display"
     };
     if (input_cursor != input_len) return;
     int start = input_len;
@@ -3684,6 +5318,8 @@ static void shell_complete(void)
     if (command_word) {
         for (u32 i = 0; i < sizeof(commands) / sizeof(commands[0]); i++)
             shell_completion_match(commands[i], prefix, common, &matches);
+        for (u32 i = 0; i < sizeof(shell_extra_commands) / sizeof(shell_extra_commands[0]); i++)
+            shell_completion_match(shell_extra_commands[i], prefix, common, &matches);
     } else {
         for (int i = 0; prefix[i]; i++) if (prefix[i] == '/') leaf = i + 1;
         if (leaf) {
@@ -3727,6 +5363,8 @@ static void shell_complete(void)
         if (command_word) {
             for (u32 i = 0; i < sizeof(commands) / sizeof(commands[0]); i++)
                 if (shell_prefix(commands[i], prefix)) { term_print(commands[i]); term_print("  "); }
+            for (u32 i = 0; i < sizeof(shell_extra_commands) / sizeof(shell_extra_commands[0]); i++)
+                if (shell_prefix(shell_extra_commands[i], prefix)) { term_print(shell_extra_commands[i]); term_print("  "); }
             term_putc('\n');
         } else {
             for (int i = 1; i < FS_MAX_NODES; i++) {
@@ -3741,7 +5379,37 @@ static void shell_complete(void)
 
 static int shell_handle_input(int key)
 {
-    if (key == KEY_ENTER) {
+    if (key == KEY_PGUP || key == KEY_PGDOWN) {
+        term_scroll_rows += key == KEY_PGUP ? 8 : -8;
+    } else if (key == 22) {
+        int n = k_strlen(desktop_clipboard);
+        if (n >= INPUT_MAX - input_len) {
+            term_println("Paste exceeds command length.");
+        } else {
+            for (int i = input_len; i >= input_cursor; i--) input[i + n] = input[i];
+            for (int i = 0; i < n; i++) {
+                char c = desktop_clipboard[i];
+                input[input_cursor++] = c >= 32 && c <= 126 ? c : ' ';
+            }
+            input_len += n;
+        }
+    } else if (key == 3 && keyboard_shift) {
+        if (input_len) clipboard_set(input, input_len);
+        else {
+            int pos = 0;
+            for (int row = 0; row <= term_row; row++) {
+                char *line = term_line(row);
+                int n = TERM_COLS;
+                while (n && line[n-1] == ' ') n--;
+                if (pos + n + 1 > (int)FS_FILE_MAX) break;
+                k_memcpy(desktop_clipboard + pos, line, n);
+                pos += n;
+                desktop_clipboard[pos++] = '\n';
+            }
+            desktop_clipboard[pos] = 0;
+        }
+    } else if (key == KEY_ENTER) {
+        term_scroll_rows = 0;
         char line[INPUT_MAX];
         str_copy(line, input, sizeof(line));
         print_prompted_command(line);
@@ -3767,9 +5435,9 @@ static int shell_handle_input(int key)
         if (input_cursor) input_cursor--;
     } else if (key == KEY_RIGHT) {
         if (input_cursor < input_len) input_cursor++;
-    } else if (key == 1) {
+    } else if (key == 1 || key == KEY_HOME) {
         input_cursor = 0;
-    } else if (key == 5) {
+    } else if (key == 5 || key == KEY_END) {
         input_cursor = input_len;
     } else if (key == 12) {
         term_clear();
@@ -3793,83 +5461,33 @@ static int shell_handle_input(int key)
 static void handle_menu_key(int key)
 {
     if (key == KEY_ESC) {
-        app_menu_open = 0;
-    } else if (key == KEY_UP || key == 'w' || key == 'W') {
-        menu_index = (menu_index + MENU_ITEMS - 1) % MENU_ITEMS;
-    } else if (key == KEY_DOWN || key == 's' || key == 'S') {
-        menu_index = (menu_index + 1) % MENU_ITEMS;
-    } else if (key == KEY_ENTER) {
+        toggle_app_menu();
+    } else if (key == KEY_UP || key == KEY_DOWN) {
+        int direction = key == KEY_UP ? -1 : 1;
+        for (int n = 0; n < MENU_ITEMS; n++) {
+            menu_index = (menu_index + direction + MENU_ITEMS) % MENU_ITEMS;
+            if (menu_matches(menu_index)) break;
+        }
+        int pos = 0;
+        for (int i = 0; i < menu_index; i++) if (menu_matches(i)) pos++;
+        int visible = wm_menu_visible_rows();
+        if (pos < menu_scroll) menu_scroll = pos;
+        if (pos >= menu_scroll + visible) menu_scroll = pos - visible + 1;
+    } else if (key == KEY_ENTER && menu_index >= 0 && menu_matches(menu_index)) {
         open_menu_item(menu_index);
+    } else {
+        int n = k_strlen(menu_search);
+        if (key == KEY_BACKSPACE && n) menu_search[n - 1] = 0;
+        else if (key >= 32 && key <= 126 && n + 1 < (int)sizeof(menu_search)) {
+            menu_search[n] = (char)key;
+            menu_search[n + 1] = 0;
+        } else return;
+        menu_scroll = 0;
+        menu_index = menu_item_in_row(0);
     }
 }
 
-static void files_open_selected(void)
-{
-    int node = fs_nth_child(files_dir, files_selection);
-    if (node < 0) {
-        return;
-    }
-    if (fs_is_dir(node)) {
-        files_dir = node;
-        files_selection = 0;
-    } else if (fs_is_file(node)) {
-        editor_load_node(node);
-        open_app(APP_EDITOR);
-    }
-}
 
-static int files_click(struct Window *w, int x, int y)
-{
-    int fx = w->x + 14;
-    int fy = w->y + TITLEBAR_H + 12;
-    int row_y = fy + 52;
-    if (!point_in_rect(x, y, fx, fy, w->w - 28, w->h - TITLEBAR_H - 24)) {
-        return 0;
-    }
-    if (files_dir != FS_ROOT) {
-        if (point_in_rect(x, y, fx, row_y - 2, w->w - 34, WM_FILE_ROW - 2)) {
-            files_dir = fs_parent_dir(files_dir);
-            files_selection = 0;
-            return 1;
-        }
-        row_y += WM_FILE_ROW;
-    }
-    if (y < row_y - 2 || y >= w->y + w->h - 18) return 1;
-    int index = files_scroll + (y - row_y + 2) / WM_FILE_ROW;
-    if (index >= 0 && index < fs_child_count(files_dir)) {
-        files_selection = index;
-        files_open_selected();
-        return 1;
-    }
-    return 1;
-}
-
-static int handle_files_key(int key)
-{
-    int count = fs_child_count(files_dir);
-    if (key == KEY_UP) {
-        if (files_selection > 0) {
-            files_selection--;
-        }
-        return 1;
-    }
-    if (key == KEY_DOWN) {
-        if (files_selection < count - 1) {
-            files_selection++;
-        }
-        return 1;
-    }
-    if (key == KEY_BACKSPACE || key == KEY_LEFT) {
-        files_dir = fs_parent_dir(files_dir);
-        files_selection = 0;
-        return 1;
-    }
-    if (key == KEY_ENTER || key == KEY_RIGHT) {
-        files_open_selected();
-        return 1;
-    }
-    return 0;
-}
 
 static void editor_move_vertical(int direction)
 {
@@ -3895,53 +5513,108 @@ static void editor_move_vertical(int direction)
 
 static int handle_editor_key(int key)
 {
-    if (key == KEY_F4) {
-        if (editor_save()) {
-            term_println("EDITOR SAVED");
-        } else {
-            term_println("EDITOR SAVE FAILED");
+#if !__STDC_HOSTED__
+    if (editor_extra_key(key)) return 1;
+#endif
+    int start, end;
+    editor_selection(&start, &end);
+    if (key == 6) {
+        if (end > start && end - start < (int)sizeof(editor_find)) {
+            k_memcpy(editor_find, editor_buf + start, end - start);
+            editor_find[end - start] = 0;
         }
+        editor_finding = find_selected = 1;
+        editor_status = NULL;
         return 1;
     }
-    if (key == KEY_LEFT) {
-        editor_preferred_col = -1;
-        if (editor_cursor > 0) {
-            editor_cursor--;
+    if (editor_finding) {
+        int n = k_strlen(editor_find);
+        if (key == KEY_ESC) { editor_finding = 0; editor_status = NULL; }
+        else if (key == 1) find_selected = 1;
+        else if (key == KEY_ENTER && n) {
+            int pos = keyboard_shift ? start - 1 : end;
+            editor_status = "No match in this document.";
+            for (int k = 0; k <= editor_len; k++, pos += keyboard_shift ? -1 : 1) {
+                if (pos < 0) pos = editor_len;
+                if (pos > editor_len) pos = 0;
+                if (n > editor_len - pos) continue;
+                int j = 0;
+                while (j < n && upper_char(editor_buf[pos + j]) == upper_char(editor_find[j])) j++;
+                if (j == n) {
+                    editor_anchor = pos; editor_cursor = pos + n;
+                    editor_follow_cursor = 1; editor_status = NULL;
+                    break;
+                }
+            }
+            find_selected = 0;
+        } else if (key == KEY_BACKSPACE) {
+            if (find_selected) editor_find[0] = 0;
+            else if (n) editor_find[n - 1] = 0;
+            find_selected = 0; editor_status = NULL;
+        } else if (key >= 32 && key <= 126) {
+            if (find_selected) n = 0;
+            if (n + 1 < (int)sizeof(editor_find)) { editor_find[n] = (char)key; editor_find[n + 1] = 0; }
+            find_selected = 0; editor_status = NULL;
+        } else return 0;
+        return 1;
+    }
+    if (key == KEY_F4 || key == 19) {
+        term_println(editor_save() ? "EDITOR SAVED" : "EDITOR SAVE FAILED");
+    } else if (key == 1) {
+        editor_anchor = 0;
+        editor_cursor = editor_len;
+        editor_follow_cursor = 1;
+    } else if (key == 3 || key == 24) {
+        if (start != end) {
+            clipboard_set(editor_buf + start, end - start);
+            if (key == 24) editor_replace("", 0);
+            else editor_status = "Selection copied.";
         }
-        return 1;
-    }
-    if (key == KEY_RIGHT) {
-        editor_preferred_col = -1;
-        if (editor_cursor < editor_len) {
-            editor_cursor++;
+    } else if (key == 22) {
+        if (desktop_clipboard[0]) editor_replace(desktop_clipboard, k_strlen(desktop_clipboard));
+    } else if (key == 26 || key == 25) {
+        int position = edit_position + ((key == 25 || keyboard_shift) ? 1 : -1);
+        if (position >= 0 && position < edit_count) {
+            edit_position = position;
+            struct EditSnapshot *s = &editor_history[(edit_first + position) % EDIT_HISTORY];
+            str_copy(editor_buf, s->text, sizeof(editor_buf));
+            editor_len = k_strlen(editor_buf);
+            editor_cursor = s->cursor;
+            editor_anchor = s->anchor;
+            editor_dirty = editor_differs();
+            editor_preferred_col = -1;
+            editor_follow_cursor = 1;
+            editor_status = NULL;
         }
-        return 1;
-    }
-    if (key == KEY_UP || key == KEY_DOWN) {
-        editor_move_vertical(key == KEY_UP ? -1 : 1);
-        return 1;
-    }
-    if (key == KEY_TAB) {
-        if (editor_len <= (int)FS_FILE_MAX - 4)
-            for (int i = 0; i < 4; i++) editor_insert_char(' ');
-        return 1;
-    }
-    if (key == KEY_BACKSPACE) {
-        editor_backspace();
-        return 1;
-    }
-    if (key == KEY_ENTER) {
-        editor_insert_char('\n');
-        return 1;
-    }
-    if (key >= 32 && key <= 126) {
-        editor_insert_char((char)key);
-        return 1;
-    }
-    return 0;
+    } else if (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP || key == KEY_DOWN ||
+               key == KEY_HOME || key == KEY_END) {
+        if (keyboard_shift && editor_anchor < 0) editor_anchor = editor_cursor;
+        if (!keyboard_shift) editor_anchor = -1;
+        if (key == KEY_UP || key == KEY_DOWN) editor_move_vertical(key == KEY_UP ? -1 : 1);
+        else {
+            editor_preferred_col = -1;
+            if (key == KEY_LEFT) editor_cursor = !keyboard_shift && start != end ? start : editor_cursor - (editor_cursor > 0);
+            if (key == KEY_RIGHT) editor_cursor = !keyboard_shift && start != end ? end : editor_cursor + (editor_cursor < editor_len);
+            if (key == KEY_HOME) while (editor_cursor > 0 && (keyboard_ctrl || editor_buf[editor_cursor - 1] != '\n')) editor_cursor--;
+            if (key == KEY_END) while (editor_cursor < editor_len && (keyboard_ctrl || editor_buf[editor_cursor] != '\n')) editor_cursor++;
+        }
+        editor_follow_cursor = 1;
+    } else if (key == KEY_TAB) editor_replace("    ", 4);
+    else if (key == KEY_BACKSPACE || key == KEY_DELETE) {
+        if (start == end) {
+            if (key == KEY_BACKSPACE && editor_cursor > 0) editor_anchor = editor_cursor - 1;
+            if (key == KEY_DELETE && editor_cursor < editor_len) editor_anchor = editor_cursor + 1;
+        }
+        editor_replace("", 0);
+    } else if (key == KEY_ENTER) editor_replace("\n", 1);
+    else if (key >= 32 && key <= 126) {
+        char c = (char)key;
+        editor_replace(&c, 1);
+    } else return 0;
+    return 1;
 }
 
-static void settings_activate(void)
+static void settings_activate(int direction)
 {
     if (settings_selection == 0) {
         setting_accent = (setting_accent + 1) % 4;
@@ -3955,20 +5628,35 @@ static void settings_activate(void)
         wm_tile();
     } else if (settings_selection == 5) {
         wm_cascade();
+    } else if (settings_selection == 6) {
+        sound_change(audio_volume() + direction * 10, audio_muted());
+    } else if (settings_selection == 7) {
+        sound_change(audio_volume(), !audio_muted());
+    } else if (settings_selection == 8) {
+        if (audio_available() && !audio_muted() && audio_volume()) audio_test();
+    } else if (settings_selection == 9) {
+        display_choose();
+    } else if (settings_selection == 10) {
+        sound_play_or_stop();
+    } else if (settings_selection == 11) {
+        if (pacing_bench_active()) bench_stop();
+        pacing_set_rate(desktop_hz == 60 ? 120 : 60);
     }
+    if (settings_selection < 4) desktop_prefs_save();
 }
 
 static int settings_click(struct Window *w, int x, int y)
 {
+    if (settings_extra_click(w, x, y)) return 1;
     int sx = w->x + 18;
-    int sy = w->y + TITLEBAR_H + 18;
+    int sy = settings_content_top(w);
     int first = wm_settings_first(w);
     for (int i = first; i < WM_SETTINGS_COUNT; i++) {
         int row_y = sy + 44 + (i - first) * 28;
         if (row_y + 22 > w->y + w->h - 8) break;
         if (point_in_rect(x, y, sx, row_y, w->w - 36, 22)) {
             settings_selection = i;
-            settings_activate();
+            settings_activate(i == 6 && x < sx + w->w - 65 ? -1 : 1);
             return 1;
         }
     }
@@ -3977,6 +5665,7 @@ static int settings_click(struct Window *w, int x, int y)
 
 static int handle_settings_key(int key)
 {
+    if (settings_extra_key(key)) return 1;
     if (key == KEY_UP) {
         settings_selection = (settings_selection + WM_SETTINGS_COUNT - 1) % WM_SETTINGS_COUNT;
         return 1;
@@ -3986,7 +5675,7 @@ static int handle_settings_key(int key)
         return 1;
     }
     if (key == KEY_ENTER || key == ' ' || key == KEY_LEFT || key == KEY_RIGHT) {
-        settings_activate();
+        settings_activate(key == KEY_LEFT ? -1 : 1);
         return 1;
     }
     return 0;
@@ -3994,40 +5683,41 @@ static int handle_settings_key(int key)
 
 static void handle_key(int key)
 {
+    telem_inc_wm_key();
+    if (key == KEY_ESC && pacing_bench_active()) { bench_stop(); return; }
+    if (session_dialog) { session_key(key); return; }
+    if (keyboard_ctrl && (keyboard_alt || keyboard_shift) && key == 12) { session_lock(); return; }
+    if (keyboard_ctrl && (keyboard_alt || keyboard_shift) && key == 8) { help_open(); return; }
+    if (keyboard_ctrl && keyboard_alt && key == 6) { studio_open(STUDIO_SEARCH); return; }
+    if (keyboard_ctrl && keyboard_alt && key == 13) { a11y_toggle_loupe(); return; }
+    if (keyboard_ctrl && keyboard_alt && key == 19) { files_screenshot(1); return; }
+    if (keyboard_ctrl && keyboard_alt && key == 20) {
+        theme_apply((theme_current() + 1) % SYSTEM_THEME_COUNT, 1);
+        telem_inc_theme_switch();
+        damage_all();
+        return;
+    }
     if (key == KEY_NONE) {
         return;
     }
+    if (tray_key(key)) return;
+    if (key == KEY_F1) { toggle_app_menu(); return; }
+    if (app_menu_open) { handle_menu_key(key); return; }
+    if (keyboard_ctrl && keyboard_alt && (key == KEY_LEFT || key == KEY_RIGHT)) {
+        wm_change_workspace(keyboard_shift);
+        return;
+    }
+    if (keyboard_alt && key == KEY_TAB) { wm_alt_tab(keyboard_shift); damage_all(); return; }
     if (key == KEY_F7) { wm_snap_active(-1); return; }
     if (key == KEY_F8) { wm_snap_active(1); return; }
     if (key == KEY_F9) { wm_tile(); return; }
     if (key == KEY_F10) { wm_cascade(); return; }
     if (key == KEY_F11) { wm_show_desktop(); return; }
     if (key == KEY_CLOSE) { close_window(active_window); return; }
-    if (key == KEY_F1) {
-        app_menu_open = !app_menu_open;
-        return;
-    }
-    if (app_menu_open) {
-        handle_menu_key(key);
-        return;
-    }
     if (active_window >= 0 && active_window < MAX_WINDOWS &&
         !windows[active_window].closed && !windows[active_window].minimized) {
-        int app = windows[active_window].app;
-        if (app == APP_FILES && handle_files_key(key)) {
-            return;
-        }
-        if (app == APP_EDITOR && handle_editor_key(key)) {
-            return;
-        }
-        if (app == APP_SETTINGS && handle_settings_key(key)) {
-            return;
-        }
+        if (vibe_ui_client_key(&windows[active_window], key)) return;
     }
-    if (active_window >= 0 && active_window < MAX_WINDOWS &&
-        windows[active_window].app == APP_TERMINAL && !windows[active_window].minimized &&
-        !windows[active_window].closed &&
-        shell_handle_input(key)) return;
     if (key == KEY_F2 || key == KEY_TAB) {
         focus_window_step(1);
         return;
@@ -4064,38 +5754,102 @@ static void handle_key(int key)
     }
 }
 
+#include "signin.inc"
+
 void kmain(void)
 {
+    (void)glyph_row;
     serial_init();
     serial_puts("VibeOS kernel online\n");
     memory_init();
+    doom_prepare();
     graphics_init();
     term_clear();
+    wm_init();
+    display_detect();
+    power_detect();
+    mouse_init();
+    tray_refresh();
+    interrupts_init();
+    native_init();
+    vpkg_init();
+    installer_init();
+    if (display_device != DISPLAY_VMWARE) gpu_start();
+    accounts_init();
+    login_loop(0);
+    fs_account = (unsigned)account_current();
     if (fs_mount()) {
         serial_puts("VibeFS mounted\n");
-        term_println("VIBEOS 0.2 - READY");
-        term_println("TYPE HELP. F1: APPS. DOOM: PLAY. F12: RETURN TO DESKTOP.");
-        term_println("UP/DOWN: HISTORY. TAB: COMPLETE. F7/F8: SNAP. F9: TILE.");
+        activity_note("Persistent storage mounted");
+        klog_emit(KLOG_INFO, KLOG_BOOT, "VibeFS mounted and user session started");
+        sound_prefs_load();
+        mixer_load_cfg();
+        theme_load_cfg();
+        term_println("Welcome to VibeOS");
+        term_newline();
+        term_println("F1  Apps    Alt+Q  Quick settings    Ctrl+Shift+H  Help");
+        term_println("Type help for commands or helpapp for the full guide.");
     } else {
         serial_puts("VibeFS mount failed\n");
-        term_println("DISK ERROR");
+        activity_note("Storage unavailable. Check the IDE disk or restore a backup.");
+        term_println("STORAGE UNAVAILABLE. CHECK IDE DISK OR RESTORE A BACKUP.");
     }
     editor_open_path("/home/user/notes.txt");
-    wm_init();
-    mouse_init();
-    interrupts_init();
-    render();
+    desktop_prefs_load();
+    pacing_load();
+    rtc_refresh();
+    a11y_load();
+    snapshot_boot_check();
+    if (boot_flags() & SNAP_BOOT_FLAG_HICONTRAST) a11y_high_contrast = 1;
+    if (boot_flags() & SNAP_BOOT_FLAG_VERBOSE) klog_set_serial_level(KLOG_DEBUG);
+    notify_init();
+    studio_init();
+    studio_load_persistent();
+    dmesg_log("Desktop services and apps initialized");
+    browser_init();
+    net_init();
+    net_prefs_load();
+    sshd_kernel_init();
+    audio_init();
+    activity_note(audio_output());
+    serial_puts("Audio: "); serial_puts(audio_output()); serial_puts("\n");
+    if (native_ready) term_println("Type programs to list installed 64-bit applications.");
+    if (libweb_installed) term_println("Open Browser and press Ctrl+H for the LibWeb guide.");
+    if (desktop_gpu) {
+        term_newline();
+        term_println("VirGL enabled. Try bench 120 to test the compositor.");
+    }
+    render(0);
     int pending = 0;
     int was_doom = 0;
-    u32 last_frame = platform_ticks_ms();
+    serial_puts("Desktop ready\n");
+    u32 last_clock = platform_ticks_ms();
+    pace_stamp = last_clock;
     u32 last_doom = 0xffffffffu;
     for (;;) {
-        if (doom_is_running()) {
+        if (lock_requested) {
+            scroll_cancel();
+            login_loop(lock_requested);
+            pending |= DIRTY_FULL;
+        }
+        if (workstation_poll()) pending |= DIRTY_FULL;
+        if (job_poll()) { damage_all(); pending |= DIRTY_FULL; }
+        if (native_poll()) { damage_all(); pending |= DIRTY_FULL; }
+        if (codex_poll()) { damage_all(); pending |= DIRTY_FULL; }
+        net_poll();
+        sshd_poll();
+        if (browser_update() && (doom_windowed || !doom_is_running())) {
+            damage_all();
+            pending |= DIRTY_FULL;
+        }
+        if (doom_is_running() && !doom_windowed) {
+            scroll_cancel();
+            if (pacing_bench_active()) bench_stop();
             was_doom = 1;
             doom_platform_pump();
-            if (!doom_is_running()) continue;
+            if (!doom_is_running() || doom_windowed) continue;
             doom_tick();
-            if (doom_is_running() && doom_frame_number() != last_doom) {
+            if (doom_is_running() && !doom_windowed && doom_frame_number() != last_doom) {
                 last_doom = doom_frame_number();
                 doom_present();
             }
@@ -4103,32 +5857,57 @@ void kmain(void)
         }
         if (was_doom) {
             was_doom = 0;
-            keyboard_shift = keyboard_ctrl = keyboard_extended = keyboard_alt = 0;
+            if (!doom_has_session()) game_closed();
+            switch_count = keyboard_shift = keyboard_ctrl = keyboard_extended = keyboard_alt = 0;
             mouse_packet_index = 0;
             mouse_buttons = mouse_prev_buttons = 0;
             frame_invalid = 1;
             pending |= DIRTY_FULL;
         }
         int old_drag = drag_window;
-        struct Window before_drag;
+        int old_preview = snap_preview;
+        struct Window before_drag = {0};
         if (old_drag >= 0) before_drag = windows[old_drag];
+        int previous_x = mouse_x, previous_y = mouse_y;
         int mouse_changed = mouse_poll();
-        pending |= mouse_changed;
+        if (gpu_stack_count && old_drag >= 0 && drag_window == old_drag && drag_mode == 1 &&
+            mouse_changed == DIRTY_FULL && old_preview == snap_preview &&
+            before_drag.w == windows[old_drag].w && before_drag.h == windows[old_drag].h)
+            pending |= DIRTY_MOTION;
+        else pending |= mouse_changed;
+        if (lock_requested) continue;
+        if (mouse_changed == DIRTY_CURSOR && !session_dialog) {
+            struct HoverArea from = hover_area(previous_x, previous_y);
+            struct HoverArea to = hover_area(mouse_x, mouse_y);
+            if (from.id != to.id) {
+                if (from.id) damage_rect(from.x, from.y, from.w, from.h);
+                if (to.id) damage_rect(to.x, to.y, to.w, to.h);
+                pending |= DIRTY_FULL;
+            }
+        }
         if (mouse_changed & DIRTY_FULL) {
             if (old_drag >= 0 && drag_window == old_drag) {
                 struct Window *w = &windows[old_drag];
-                damage_rect(before_drag.x, before_drag.y, before_drag.w + 6, before_drag.h + 6);
-                damage_rect(w->x, w->y, w->w + 6, w->h + 6);
+                damage_rect(before_drag.x, before_drag.y, before_drag.w + 7, before_drag.h + 8);
+                damage_rect(w->x, w->y, w->w + 7, w->h + 8);
             } else damage_all();
         }
         for (int i = 0; i < 64; i++) {
             u8 status = inb(0x64);
             if (!(status & 0x01) || (status & 0x20)) break;
-            int key = keyboard_event();
+            u8 scan = inb(0x60);
+            int key = keyboard_decode(scan);
+            if (game_receives_keys()) {
+                if (scan == 0x57) { game_set_windowed(0); break; }
+                if (scan == 0x58) { game_suspend_to_desktop(); break; }
+                if (!game_desktop_shortcut(key)) { doom_key(scan); continue; }
+            }
             if (key != KEY_NONE) {
+                scroll_cancel();
                 /* Ordinary typing only invalidates its window; commands and
                    window/menu changes can affect any part of the desktop. */
-                if (!app_menu_open && active_window >= 0 && active_window < MAX_WINDOWS && key != KEY_ENTER &&
+                if (!app_menu_open && !tray_open && !keyboard_alt &&
+                    active_window >= 0 && active_window < MAX_WINDOWS && key != KEY_ENTER &&
                     ((key >= 32 && key <= 126) || key == KEY_BACKSPACE ||
                      key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP ||
                      key == KEY_DOWN || key == KEY_TAB || key < 32) &&
@@ -4137,17 +5916,69 @@ void kmain(void)
                     damage_rect(w->x, w->y, w->w + 6, w->h + 6);
                 } else damage_all();
                 handle_key(key);
+                if (lock_requested) break;
                 pending |= DIRTY_FULL;
-                if (doom_is_running()) break;
+                if (doom_is_running() && !doom_windowed) break;
             }
         }
-        if (doom_is_running()) continue;
+        if (doom_is_running() && !doom_windowed) continue;
+        if (lock_requested) continue;
+        if (doom_view_transition) {
+            doom_view_transition = 0; damage_all(); pending |= DIRTY_FULL;
+        }
+        game_window_tick(&pending, &last_doom);
         u32 now = platform_ticks_ms();
-        if (pending && now - last_frame >= 16) {
-            if (pending & DIRTY_FULL) render();
-            else update_cursor_only();
+        if (media_playing && sound_media_finished()) {
+            damage_all();
+            pending |= DIRTY_FULL;
+        }
+        if (studio_tick(now)) {
+            damage_all();
+            pending |= DIRTY_FULL;
+        }
+        if (settings_extra_tick(now)) {
+            damage_rect(windows[3].x, windows[3].y, windows[3].w, windows[3].h);
+            pending |= DIRTY_FULL;
+        }
+        if (notify_tick(now)) {
+            damage_rect(0, 0, screen_w, WM_TOP);
+            pending |= DIRTY_FULL;
+        }
+        if (now - last_clock >= 1000) {
+            last_clock = now;
+            rtc_refresh();
+            if (tray_refresh()) {
+                int left = tray_damage_left();
+                damage_rect(left, 0, (int)screen_w-left, tray_open ? TRAY_Y+TRAY_H : WM_TOP);
+                pending |= DIRTY_FULL;
+            }
+        }
+        if (session_dialog == SESSION_PREVIEW && now - preview_started >= 12000) {
+            display_revert();
+            pending |= DIRTY_FULL;
+        }
+        now = platform_ticks_ms();
+        if (pacing_bench_active()) {
+            bench_poll(now);
+            damage_all();
+            pending |= bench_damage(gpu_stack_count);
+        }
+        if (frame_invalid) pending |= DIRTY_FULL;
+        if (gpu_turn) pending |= DIRTY_CURSOR;
+        if ((pending || wheel_motion.remaining) && pacing_due(now)) {
+            if (scroll_tick(now)) pending |= DIRTY_FULL;
+            if (!pending) continue;
+            if (pending & (DIRTY_FULL | DIRTY_MOTION)) render(!(pending & DIRTY_FULL));
+            else if (gpu_turn) {
+                /* The GPU redraws the last texture with a new transform. */
+                update_cursor_only();
+                u32 finished = platform_ticks_ms();
+                pacing_rendered(finished, finished - now);
+            } else { update_cursor_only(); cursor_updates++; }
             pending = 0;
-            last_frame = now;
+            /* Poll input immediately after a long draw instead of adding
+             * another timer tick to an already missed deadline. */
+            continue;
         }
         __asm__ volatile ("hlt");
     }

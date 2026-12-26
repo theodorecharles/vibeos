@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "../audio.h"
 #include "doomgeneric.h"
 #include "doomkeys.h"
 #include "doomstat.h"
@@ -16,12 +17,33 @@ static unsigned key_head, key_tail;
 static unsigned char held[256];
 static unsigned char scancode_keys[128];
 
+extern unsigned char __doom_data_start[], __doom_data_end[], __doom_defaults[];
+extern unsigned char __doom_bss_start[], __doom_bss_end[];
+
+void doom_prepare(void)
+{
+    memcpy(__doom_defaults, __doom_data_start, (uintptr_t)__doom_data_end - (uintptr_t)__doom_data_start);
+}
+
+/* The game has returned through its guarded entry point. Audio callbacks
+ * have been disconnected and the normal exit handlers have finished. Reset
+ * the embedded engine's C globals and allocator so the next launch starts
+ * cold; desktop state and the disk's WAD/save regions belong to the OS. */
+static void reset_after_exit(void)
+{
+    const char *reason = status_text;
+    memcpy(__doom_data_start, __doom_defaults, (uintptr_t)__doom_data_end - (uintptr_t)__doom_data_start);
+    memset(__doom_bss_start, 0, (uintptr_t)__doom_bss_end - (uintptr_t)__doom_bss_start);
+    status_text = reason;
+}
+
 void doom_runtime_escape(int code)
 {
+    doom_audio_suspend(1);
     running = 0;
     ended = 1;
     status_text =
-        code ? "Engine error; see serial log" : "DOOM exited; reboot to start a fresh engine";
+        code ? "DOOM stopped after an engine error. See serial log." : "DOOM closed.";
     if (boundary_active)
         __builtin_longjmp(escape_context, 1);
     for (;;)
@@ -38,15 +60,14 @@ int doom_has_wad(void)
 }
 int doom_start(void)
 {
-    static char *args[] = {"doom", "-iwad", NULL, "-nosound", "-nogui", "-mb", "32"};
-    if (ended)
-        return 0;
+    static char *args[] = {"doom", "-iwad", NULL, "-nogui", "-mb", "32"};
     if (!doom_has_wad())
     {
         status_text = "No IWAD installed; run make doom-image";
         return 0;
     }
     running = 1;
+    doom_audio_suspend(0);
     if (initialized)
     {
         if (suspended)
@@ -61,6 +82,7 @@ int doom_start(void)
     if (__builtin_setjmp(escape_context))
     {
         boundary_active = 0;
+        reset_after_exit();
         return 0;
     }
     status_text = "Loading original DOOM engine";
@@ -85,7 +107,9 @@ void doom_tick(void)
     if (!__builtin_setjmp(escape_context))
         doomgeneric_Tick();
     boundary_active = 0;
-    if (suspended)
+    if (ended)
+        reset_after_exit();
+    else if (suspended)
         suspended_at = doom_platform_ticks_ms();
 }
 static void queue_key(unsigned char key, int down)
@@ -98,6 +122,7 @@ static void queue_key(unsigned char key, int down)
 }
 void doom_stop(void)
 {
+    doom_audio_suspend(1);
     unsigned i;
     for (i = 0; i < 256; i++)
         if (held[i])
@@ -115,6 +140,18 @@ void doom_stop(void)
         status_text = "Suspended; launch DOOM to resume";
 }
 int doom_is_running(void) { return running; }
+int doom_has_session(void) { return initialized && !ended; }
+/* Use the engine's normal confirmation and exit handlers for the WM close
+ * button too. The user can keep playing or save before confirming. */
+extern void M_QuitDOOM(int choice);
+void doom_request_quit(void)
+{
+    if (!doom_has_session()) return;
+    boundary_active = 1;
+    if (!__builtin_setjmp(escape_context)) M_QuitDOOM(0);
+    boundary_active = 0;
+    if (ended) reset_after_exit();
+}
 const unsigned *doom_framebuffer(void) { return DG_ScreenBuffer; }
 unsigned doom_frame_number(void) { return frames; }
 const char *doom_status(void) { return status_text; }

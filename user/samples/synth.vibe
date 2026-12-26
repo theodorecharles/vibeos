@@ -1,0 +1,244 @@
+// Launch this example with  vibe run /share/synth.vibe
+// Pure-Vibe integer math showcase: Sieve of Eratosthenes, Fibonacci
+// sequence with identities, Collatz stopping times and ASCII bar charts.
+
+fn pad2(n: i32) {
+    if n < 10 { print!(" "); }
+    print!("{}", n);
+}
+
+fn pad3(n: i32) {
+    if n < 10 {
+        print!("  ");
+    } else if n < 100 {
+        print!(" ");
+    }
+    print!("{}", n);
+}
+
+fn pad6(n: i32) {
+    if n < 10 { print!("     "); }
+    else if n < 100 { print!("    "); }
+    else if n < 1000 { print!("   "); }
+    else if n < 10000 { print!("  "); }
+    else if n < 100000 { print!(" "); }
+    print!("{}", n);
+}
+
+fn draw_bar(len: i32) {
+    let mut rem = len;
+    while rem >= 8 {
+        print!("########");
+        rem -= 8;
+    }
+    for i in 0..rem {
+        print!("#");
+    }
+}
+
+fn gcd(a: i32, b: i32) -> i32 {
+    if b == 0 { return a; }
+    gcd(b, a % b)
+}
+
+fn run_sieve(sieve: &mut Buffer) {
+    let limit = sieve.len();
+    for i in 2..limit {
+        sieve.set(i, 1);
+    }
+    let mut p = 2;
+    while p * p < limit {
+        if sieve.get(p) == 1 {
+            let mut m = p * p;
+            while m < limit {
+                sieve.set(m, 0);
+                m += p;
+            }
+        }
+        p += 1;
+    }
+}
+
+fn print_primes(sieve: &Buffer) -> i32 {
+    let mut count = 0;
+    let mut sum = 0;
+    let mut twins = 0;
+    let mut col = 0;
+    let limit = sieve.len();
+    for n in 2..limit {
+        if sieve.get(n) == 1 {
+            count += 1;
+            sum += n;
+            if n + 2 < limit && sieve.get(n + 2) == 1 {
+                twins += 1;
+            }
+            if count <= 30 {
+                pad3(n);
+                col += 1;
+                if col == 10 {
+                    println!("");
+                    col = 0;
+                } else {
+                    print!(" ");
+                }
+            }
+        }
+    }
+    if col != 0 { println!(""); }
+    println!("Count(2..200) = {}, Sum = {}, Twin pairs = {}", count, sum, twins);
+    sum
+}
+
+fn print_prime_chart(sieve: &Buffer) {
+    println!("[4a] Prime Density Chart (buckets of 20)");
+    for bucket in 0..10 {
+        let start = bucket * 20;
+        let stop = start + 20;
+        let mut count = 0;
+        for n in start..stop {
+            if sieve.get(n) == 1 {
+                count += 1;
+            }
+        }
+        pad3(start);
+        print!("..");
+        pad3(stop - 1);
+        print!(" (");
+        pad2(count);
+        print!(") |");
+        draw_bar(count * 3);
+        println!("");
+    }
+}
+
+fn fill_fib(fib: &mut Buffer) {
+    fib.set(0, 0);
+    fib.set(1, 1);
+    for i in 2..fib.len() {
+        fib.set(i, fib.get(i - 1) + fib.get(i - 2));
+    }
+}
+
+fn print_fib(fib: &Buffer) -> i32 {
+    println!("[2] Fibonacci Sequence F(0)..F(30)");
+    for row in 0..4 {
+        for c in 0..5 {
+            let k = row * 5 + c;
+            print!("F(");
+            pad2(k);
+            print!(")=");
+            pad6(fib.get(k));
+            if c < 4 { print!("  "); }
+        }
+        println!("");
+    }
+    let mut sum28 = 0;
+    for i in 0..29 {
+        sum28 += fib.get(i);
+    }
+    let sum_ok = sum28 == fib.get(30) - 1;
+    let g_val = gcd(fib.get(24), fib.get(18));
+    let g_idx = fib.get(gcd(24, 18));
+    let gcd_ok = g_val == g_idx;
+    println!("F(25) = {}, F(30) = {}", fib.get(25), fib.get(30));
+    println!("Identity sum(F(0..29)) == F(30)-1: {} ({})", sum_ok, sum28);
+    println!("Identity gcd(F(24), F(18)) == F(6): {} ({})", gcd_ok, g_val);
+    fib.get(30)
+}
+
+fn collatz_steps(mut n: i32) -> i32 {
+    let mut steps = 0;
+    while n > 1 {
+        if n % 2 == 0 {
+            n /= 2;
+        } else {
+            n = n * 3 + 1;
+        }
+        steps += 1;
+    }
+    steps
+}
+
+fn collatz_peak(mut n: i32) -> i32 {
+    let mut peak = n;
+    while n > 1 {
+        if n % 2 == 0 {
+            n /= 2;
+        } else {
+            n = n * 3 + 1;
+        }
+        if n > peak { peak = n; }
+    }
+    peak
+}
+
+fn fill_collatz(table: &mut Buffer) {
+    for n in 1..table.len() {
+        table.set(n, collatz_steps(n));
+    }
+}
+
+fn print_collatz_summary(table: &Buffer) -> i32 {
+    let mut total = 0;
+    let mut max_n = 1;
+    let mut max_steps = 0;
+    for n in 1..table.len() {
+        let s = table.get(n);
+        total += s;
+        if s > max_steps {
+            max_steps = s;
+            max_n = n;
+        }
+    }
+    let avg_x10 = total * 10 / 64;
+    println!("[3] Collatz Stopping Times (1 to 64)");
+    println!("Longest: n = {} ({} steps, peak = {})", max_n, max_steps, collatz_peak(max_n));
+    println!("n = 27:  {} steps, peak = {}", table.get(27), collatz_peak(27));
+    println!("Total steps = {}, Avg = {}.{}", total, avg_x10 / 10, avg_x10 % 10);
+    total
+}
+
+fn print_collatz_chart(table: &Buffer) {
+    println!("[4b] Collatz Bar Chart (1 to 32, 1 '#' = 3 steps)");
+    for n in 1..33 {
+        let s = table.get(n);
+        let mut width = (s + 1) / 3;
+        if s > 0 && width == 0 { width = 1; }
+        print!("n=");
+        pad2(n);
+        print!(" (");
+        pad3(s);
+        print!(") |");
+        draw_bar(width);
+        println!("");
+    }
+}
+
+fn main() -> i32 {
+    println!("=== Vibe 0.1 Integer Math Synth ===");
+    println!("[1] Sieve of Eratosthenes (first 30 primes shown)");
+    let mut sieve = Buffer::new(201);
+    run_sieve(&mut sieve);
+    let prime_sum = print_primes(&sieve);
+    println!("");
+
+    let mut fib = Buffer::new(31);
+    fill_fib(&mut fib);
+    let fib30 = print_fib(&fib);
+    println!("");
+
+    let mut collatz = Buffer::new(65);
+    fill_collatz(&mut collatz);
+    let collatz_total = print_collatz_summary(&collatz);
+    println!("");
+
+    print_prime_chart(&sieve);
+    println!("");
+    print_collatz_chart(&collatz);
+    println!("");
+
+    let checksum = (prime_sum * 31 + fib30 * 17 + collatz_total * 13) & 0x7fffffff;
+    println!("SUMMARY primes_sum={} fib30={} collatz_total={} checksum={}",
+             prime_sum, fib30, collatz_total, checksum);
+    0
+}

@@ -237,7 +237,7 @@ void I_BindSoundVariables(void);
 // Sound modules
 
 void I_InitTimidityConfig(void);
-#ifdef FEATURE_SOUND
+#if defined(FEATURE_SOUND) || defined(VIBEOS_SOUND)
 extern sound_module_t DG_sound_module;
 extern music_module_t DG_music_module;
 #endif
