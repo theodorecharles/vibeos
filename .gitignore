@@ -35,10 +35,13 @@ __pycache__/
 *.vku
 
 # Game assets & archives (case-insensitive)
-*.wad
-*.WAD
-*.zip
-*.ZIP
+*.[wW][aA][dD]
+*.[pP][kK]3
+*.[pP][aA][kK]
+*.[vV][pP][kK]
+*.[bB][sS][pP]
+*.[vV][gG][dD]
+*.[zZ][iI][pP]
 
 # Secrets & local credentials
 .env
